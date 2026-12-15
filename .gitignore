@@ -1,0 +1,11 @@
+.venv/
+.venv-videophy/
+models/videocon_physics/
+third_party/videophy/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+outputs/
+build/
+dist/
+tests/

@@ -1,0 +1,134 @@
+"""Shared SGLang service lifecycle for standalone inference and benchmarks."""
+
+import argparse
+from contextlib import contextmanager
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import time
+from urllib.request import urlopen
+
+from . import h3
+
+
+def positive(text):
+    n = int(text)
+    if n <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def add_h3_options(parser):
+    gpu = parser.add_argument_group("MiniMax-H3 / SGLang Diffusion")
+    gpu.add_argument("--devices", default=os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7"))
+    gpu.add_argument("--tp", type=positive, default=2)
+    gpu.add_argument("--steps", type=positive, default=50)
+    gpu.add_argument("--port", type=int, default=30010)
+    local = Path("/mnt/geminihzceph/public/model/MiniMax-H3")
+    gpu.add_argument("--model", default=os.getenv("H3_MODEL", str(local) if local.is_dir()
+                                                else "MiniMaxAI/MiniMax-H3"))
+    gpu.add_argument("--sglang", default=os.getenv("SGLANG_BIN", "sglang"))
+    gpu.add_argument("--startup-timeout", type=positive, default=1800)
+    gpu.add_argument("--request-timeout", type=positive, default=3600)
+    gpu.add_argument("--ref2va-url", help="use an already running Ref2VA service (no /v1)")
+    return gpu
+
+
+def server_command(args, variant):
+    world = len(args.devices)
+    if world % args.tp:
+        raise ValueError("--tp must divide the number of visible devices")
+    return [
+        args.sglang, "serve", "--model-path", args.model, "--model-variant", variant,
+        "--num-gpus", str(world), "--tp-size", str(args.tp),
+        "--ulysses-degree", str(world // args.tp), "--encoder-parallel", "auto",
+        "--performance-mode", "speed", "--host", "127.0.0.1", "--port", str(args.port),
+        "--master-port", str(args.port + 100), "--scheduler-port", str(args.port + 200),
+        "--strict-ports",
+    ]
+
+
+@contextmanager
+def server(args, variant):
+    external = args.t2va_url if variant == "fl2va" else args.ref2va_url
+    if external:
+        yield external
+        return
+    with local_service(args, variant, server_command(args, variant), args.devices, args.port) as url:
+        yield url
+
+
+@contextmanager
+def local_service(args, name, command, devices, port):
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(devices))
+    url = f"http://127.0.0.1:{port}"
+    log = args.out / f"{name}.log"
+    with socket.socket() as probe:
+        probe.settimeout(1)
+        if probe.connect_ex(("127.0.0.1", port)) == 0:
+            raise RuntimeError(f"{url} already in use. Set --port or use explicit service URLs")
+    print(f"Starting {name} on {env['CUDA_VISIBLE_DEVICES']}. Log: {log}", flush=True)
+    with log.open("a") as handle:
+        proc = subprocess.Popen(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    try:
+        deadline = time.monotonic() + args.startup_timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"{name} exited with {proc.returncode}. See {log}")
+            try:
+                with urlopen(url + "/health", timeout=5) as response:
+                    if response.status == 200:
+                        break
+            except (OSError, HTTPException):
+                pass
+            time.sleep(3)
+        else:
+            raise TimeoutError(f"{name} startup timed out. See {log}")
+        yield url
+    finally:
+        # Signal only the group we created, never an external server.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=45)
+            # Child workers may still own GPU memory after the HTTP process exits.
+            os.killpg(proc.pid, signal.SIGKILL)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def generate_video(args, url, path, params):
+    """Save the request and publish the MP4 only once the full download succeeds."""
+    path.with_suffix(".request.json").write_text(
+        json.dumps(h3.payload(**params), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+    tmp = path.with_suffix(".part.mp4")
+    h3.generate(url, output=tmp, timeout=args.request_timeout, **params)
+    tmp.replace(path)
+
+
+def request(row, spec):
+    ref = row["reference"]
+    return dict(model=spec["model"], caption=row["caption"], seed=row["seed"],
+                seconds=spec["seconds"], steps=spec["steps"],
+                reference=Path(ref) if ref else None)
+
+
+def generate(args, spec, rows):
+    # Run serially within a server. The diffusion model itself is distributed.
+    for variant, arms in (("fl2va", ("h3",)), ("ref2va", ("guided", "static"))):
+        todo = [row for row in rows if row["arm"] in arms and not Path(row["video"]).exists()]
+        if not todo:
+            continue
+        with server(args, variant) as url:
+            for i, row in enumerate(todo, 1):
+                path = Path(row["video"])
+                print(f"{variant} {i}/{len(todo)} {path}", flush=True)
+                generate_video(args, url, path, request(row, spec))

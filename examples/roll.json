@@ -1,0 +1,21 @@
+{
+  "prompt": "带有深色接缝和白色标记的橙色篮球，在平坦的台面上向右匀速滚动。固定近景。",
+  "width": 576, "height": 288, "fps": 24, "frames": 48, "seed": 7,
+  "camera": {"eye": [0, -2.85, 0.66], "target": [0, 0, 0.18], "fov_y": 17},
+  "objects": [
+    {
+      "id": "basketball", "material": "rubber", "friction": 0, "restitution": 0,
+      "initial_velocity": [0.48, 0, 0], "angular_velocity": [0, 3, 0],
+      "gaussians": [
+        {"position": [-0.47, 0, 0.16], "scale": [0.16, 0.16, 0.16],
+         "color": [1, 0.405, 0.09], "texture": "basketball"}
+      ]
+    },
+    {
+      "id": "track", "material": "wood", "static": true,
+      "gaussians": [
+        {"position": [0, 0, -0.06], "scale": [1.24, 0.55, 0.06], "color": [0.31, 0.72, 0.70]}
+      ]
+    }
+  ]
+}

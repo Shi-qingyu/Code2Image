@@ -1,0 +1,5 @@
+numpy==2.2.6
+pybullet==3.2.7
+imageio-ffmpeg==0.6.0
+pillow==11.3.0
+plyfile==1.1.3
