@@ -7,10 +7,7 @@ if [[ "${1:-}" == "--h3" ]]; then
     exec bash ./run_baseline_8gpu.sh "$@"
 fi
 
-python_bin="${PYTHON:-python3}"
-if [[ -z "${PYTHON:-}" && -x .venv/bin/python ]]; then
-    python_bin=.venv/bin/python
-fi
+source ./scripts/runtime.sh
 
 "$python_bin" -m code2image run examples/bounce.json \
     --out outputs/bounce --modes gray sparse translation mesh hybrid

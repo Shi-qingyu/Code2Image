@@ -6,6 +6,7 @@ from http.client import HTTPException
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -13,6 +14,7 @@ import time
 from urllib.request import urlopen
 
 from . import h3
+from ..runtime import worker_environment
 
 
 def positive(text):
@@ -31,7 +33,10 @@ def add_h3_options(parser):
     local = Path("/mnt/geminihzceph/public/model/MiniMax-H3")
     gpu.add_argument("--model", default=os.getenv("H3_MODEL", str(local) if local.is_dir()
                                                 else "MiniMaxAI/MiniMax-H3"))
-    gpu.add_argument("--sglang", default=os.getenv("SGLANG_BIN", "sglang"))
+    root = Path(__file__).resolve().parents[2]
+    binary = Path(os.getenv("SGLANG_ENV", root / ".venv-sglang")) / "bin/sglang"
+    gpu.add_argument("--sglang", default=os.getenv("SGLANG_BIN") or (
+        str(binary) if os.getenv("SGLANG_ENV") or binary.is_file() else "sglang"))
     gpu.add_argument("--startup-timeout", type=positive, default=1800)
     gpu.add_argument("--request-timeout", type=positive, default=3600)
     gpu.add_argument("--ref2va-url", help="use an already running Ref2VA service (no /v1)")
@@ -64,7 +69,14 @@ def server(args, variant):
 
 @contextmanager
 def local_service(args, name, command, devices, port):
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(devices))
+    executable = shutil.which(command[0])
+    if executable is None:
+        option = "--planner-url" if name == "planner" else (
+            "--t2va-url" if name == "fl2va" else "--ref2va-url")
+        raise FileNotFoundError(
+            f"Cannot start {name}: SGLang executable {command[0]!r} not found. "
+            f"Set SGLANG_BIN to the path to sglang or use {option} for an existing service.")
+    env = worker_environment(executable, ",".join(devices))
     url = f"http://127.0.0.1:{port}"
     log = args.out / f"{name}.log"
     with socket.socket() as probe:
@@ -104,14 +116,16 @@ def local_service(args, name, command, devices, port):
         proc.wait()
 
 
-def generate_video(args, url, path, params):
+def generate_video(args, url, path, params, *, verify=None):
     """Save the request and publish the MP4 only once the full download succeeds."""
     path.with_suffix(".request.json").write_text(
         json.dumps(h3.payload(**params), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
     tmp = path.with_suffix(".part.mp4")
     h3.generate(url, output=tmp, timeout=args.request_timeout, **params)
+    metadata = verify(tmp) if verify is not None else None
     tmp.replace(path)
+    return metadata
 
 
 def request(row, spec):

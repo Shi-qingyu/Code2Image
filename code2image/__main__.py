@@ -4,20 +4,20 @@ import argparse
 import json
 from pathlib import Path
 
-from . import baseline
+from . import baseline, coding, full
 from .pipeline import MODES, run, write_json
 from .planner import plan
 from .scene import parse_scene
 from .score import score_video
 
 
-def _assets(items):
+def _paths(items, option="--asset"):
     assets = {}
     for item in items:
         name, sep, path = item.partition("=")
         if not sep or not name or not path or name in assets:
-            raise ValueError("use --asset ID=PATH once per object")
-        if Path(path).suffix.lower() not in (".ply", ".npz"):
+            raise ValueError(f"use {option} ID=PATH once per object")
+        if option != "--mask" and Path(path).suffix.lower() not in (".ply", ".npz"):
             raise ValueError("expected a 3DGS .ply or .npz asset")
         assets[name] = Path(path)
     return assets
@@ -27,6 +27,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m code2image")
     commands = parser.add_subparsers(dest="action", required=True)
     baseline.add_options(commands)
+    baseline.add_options(commands, full=True)
     render = commands.add_parser("run", help="simulate a scene and render drafts on CPU")
     render.add_argument("scene", type=Path, help="scene JSON")
     render.add_argument("--out", type=Path, required=True)
@@ -36,6 +37,7 @@ def main(argv=None):
     render.add_argument("--samples", type=int, default=4096,
                         help="approximate splats on the largest part per procedural object")
     render.add_argument("--compare-spin", metavar="ID", help="pair with a no-spin simulation")
+    render.add_argument("--program", type=Path, help="replay a saved physics program without GPT")
 
     score = commands.add_parser("score", help="track the roll demo's marker in decoded video")
     score.add_argument("run_dir", type=Path, help="folder with scene.json and trajectory.npz")
@@ -53,8 +55,12 @@ def main(argv=None):
     predict.add_argument("--out", type=Path, required=True, help="output scene JSON")
     args = parser.parse_args(argv)
     try:
-        if args.action == "baseline":
-            baseline.run_baseline(args, _assets(args.asset))
+        if args.action in ("baseline", "full"):
+            args.mask = _paths(args.mask, "--mask")
+            args.sam3d_cloud = _paths(args.sam3d_cloud, "--sam3d-cloud")
+            args.asset = _paths(args.asset)
+            execute = full.run_full if args.action == "full" else baseline.run_baseline
+            execute(args, args.asset)
         elif args.action == "score":
             if args.video:
                 paths = {str(args.video): args.video}
@@ -76,8 +82,9 @@ def main(argv=None):
             print(args.out)
         else:
             scene = parse_scene(json.loads(args.scene.read_text("utf-8")))
-            manifest = run(scene, args.out, modes=args.modes, assets=_assets(args.asset),
-                           samples=args.samples, compare_spin=args.compare_spin)
+            program = coding.load_program(args.program, scene) if args.program else None
+            manifest = run(scene, args.out, modes=args.modes, assets=_paths(args.asset),
+                           samples=args.samples, compare_spin=args.compare_spin, program=program)
             if "spin_test" in manifest:
                 print(json.dumps(manifest["spin_test"], indent=2))
             print(args.out / "manifest.json")

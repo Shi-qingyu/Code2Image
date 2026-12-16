@@ -2,9 +2,174 @@
 
 这个免训练 baseline 用少量带语义的三维高斯描述物体。PyBullet 用对应的球或盒子做刚体仿真，NumPy 将同一物体的位姿传给稠密外观高斯，合成 RGB 草稿。完整推理用 MiniMax-H3 Ref2VA 根据提示词和草稿生成最终视频。
 
+**[单图重建与刚体动画](docs/sam3d.md)** 在现有入口加 `--sam3d --image` 即可用 VLM 规划实例与运动、SAM 3 分割、SAM 3D Objects 重建，再配准到物理场景。加 `--draft-only` 可先检查仿真草稿和 H3 请求。真实重建需要另行准备 Meta 的授权权重及推理环境。
+
+**[VLM 编程控制 3D 高斯](#用-vlm-编程控制-3d-高斯)** 在 `full` 或 `baseline` 加 `--coding-agent vlm`，让 Qwen-VL 根据原图与绑定后的高斯编写仿真程序。也可以选择 [GPT 编程](#用-gpt-生成物理程序)。程序支持离线重放。
+
 **[MiniMax-H3 × VideoPhy-1 八卡对照实验](docs/videophy.md)** 用同一批提示词比较 H3 直出、Gaussian 草稿、H3 静态参考和 H3 动态草稿参考，输出物理常识分、语义一致性分及配对差值。入口为 `bash run_videophy_8gpu.sh`。
 
-## 8 卡完整推理
+## 一张图和提示词生成视频
+
+[run_full_inference.sh](run_full_inference.sh) 默认启用 SAM 3D。Qwen3-VL 根据图文规划实例框、材质、碰撞体和初始运动，SAM 3 分割实例，SAM 3D Objects 重建外观高斯。配准后由 PyBullet 驱动刚体运动，渲染草稿。MiniMax-H3 Ref2VA 同时接收原图和运动草稿。当前物理求解支持刚体，暂未接入 MPM 形变。
+
+本共享目录已有主程序、分割环境、模型权重和 SAM 3D 源码。首次在 GPU 节点补装缺失的环境时运行前两行。已有环境可直接设置 `SAM3D_PYTHON` 和 `SGLANG_BIN`，跳过安装。新机器请先按[模型说明](docs/sam3d.md)准备主程序、SAM 3 和 SAM 3D 权重。
+
+```bash
+bash scripts/setup_sam3d_gpu.sh
+bash scripts/setup_sglang_gpu.sh
+bash run_full_inference.sh --check
+
+bash run_full_inference.sh \
+    --image inputs/ball.jpg \
+    --prompt '篮球落在桌面上，反弹后向右滚动' \
+    --out outputs/ball_full
+```
+
+无参数运行 `bash run_full_inference.sh` 使用同一篮球图和提示词，输出到 `outputs/full_inference`。也可用 `.venv/bin/python -m code2image full` 传入相同参数。每次推理生成一个镜头，全部产物直接写入 `--out`。
+
+| 文件 | 作用 |
+| --- | --- |
+| `inference.json` | 最新阶段和状态，成功后含成片路径、帧数和时长 |
+| `planned.json`、`masks/`、`raw/`、`registered/` | VLM 场景、实例掩码、原始高斯、配准后的外观资产 |
+| `scene.json`、`trajectory.npz`、`contacts.json` | 实际仿真场景、刚体轨迹和接触事件 |
+| `hybrid.mp4`、`final.request.json` | 运动草稿和 H3 请求 |
+| `final.mp4` | H3 成片，下载并通过解码检查后才替换同名文件 |
+
+### 按阶段运行
+
+```bash
+# 用配套的场景跳过 VLM，只验证分割。改为 --draft-only 可跑到物理草稿
+bash run_full_inference.sh --image inputs/ball.jpg --scene examples/sam3d_ball.json \
+    --masks-only --out outputs/ball_masks
+
+# 有草稿后单独重跑 H3，自动读取草稿旁 manifest.json 中的提示词和种子
+bash run_full_inference.sh --image inputs/ball.jpg --draft outputs/ball_full/hybrid.mp4 \
+    --out outputs/ball_full
+```
+
+`--check` 按同一组参数检查所选阶段的本地文件、解释器和可执行文件，不加载模型，也不访问外部服务。GPU 上可用 `bash scripts/setup_sam3d_gpu.sh --check` 和 `bash scripts/setup_sglang_gpu.sh --check` 进一步检查 CUDA 和模型依赖。首次安装需要联网下载依赖，详见 [SAM 3D 环境说明](docs/sam3d_gpu_setup.md)。SGLang 默认使用独立的 `.venv-sglang`，安装版本可用 `SGLANG_VERSION` 调整。
+
+复用草稿时，`full` 会先解码并检查 [H3 支持的参考视频时长](https://huggingface.co/MiniMaxAI/MiniMax-H3)，单段为 2–15 秒。目标时长由 `--seconds` 指定，默认 5 秒。重试非默认时长的任务时，请带上原来的 `--seconds`。
+
+已有服务可指定 `--planner-url http://127.0.0.1:8000/v1 --planner-model YOUR_VLM`、`--ref2va-url http://127.0.0.1:30010`，也可设置 `PLANNER_URL`、`PLANNER_MODEL` 和 `REF2VA_URL`。规划服务会收到原图和提示词。H3 通过 `file://` 读取原图和草稿，需要与主程序共享文件路径。本地服务日志为 `planner.log` 和 `ref2va.log`。复用不同镜头时请分别指定输出目录。
+
+## 用 VLM 编程控制 3D 高斯
+
+通过 `--coding-agent vlm` 使用同一个视觉模型进行场景规划和控制程序生成。第一轮根据原图和提示词生成场景。第二轮根据原图、用户动作要求、配准后的碰撞体、相机和每个物体的高斯统计生成程序。传入 `--scene` 时只进行第二轮。程序按物体 ID 操作绑定的高斯组，求解器在每个物理子步处理碰撞与施力，渲染器每帧更新高斯中心和协方差。当前支持刚体运动。
+
+```bash
+# GPU 节点上，从图文开始，运行 VLM、SAM、物理仿真和草稿渲染
+bash run_full_inference.sh --coding-agent vlm \
+    --image inputs/ball.jpg \
+    --prompt '篮球从静止开始竖直下落，第二次触桌时才受到向右的冲量。' \
+    --out outputs/vlm_ball --draft-only
+```
+
+去掉 `--draft-only` 可继续调用 H3。默认按 GPU 设置启动本地 SGLang，规划与编程之间会释放模型显存供 SAM 使用。已有兼容 Chat Completions 的图文服务可以传 `--planner-url http://127.0.0.1:8000/v1 --planner-model YOUR_VLM`。需要认证时设置 `CODE2IMAGE_API_KEY`。该模式会将图片发送给所选 VLM。
+
+### 本地 CPU 验证
+
+只有图片和提示词时，可以让 VLM 连续生成场景和程序。下面的命令用程序采样的高斯表示外观，规划结果写入 `outputs/vlm_from_image/planned.json`，程序和草稿写入 `outputs/vlm_from_image/prompt/`。
+
+```bash
+OMP_NUM_THREADS=16 bash run_baseline_8gpu.sh --coding-agent vlm --devices '' \
+    --image inputs/ball.jpg \
+    --prompt '篮球从静止开始竖直下落，初始线速度和角速度都为零。仅在篮球第二次触碰桌面时，给篮球一个沿世界坐标 +X 方向的 0.12 N·s 冲量，使它向右滚动。' \
+    --samples 512 --draft-only --out outputs/vlm_from_image
+```
+
+下面的命令用已知场景和 1024 个合成篮球高斯验证配准、VLM 编程、仿真和渲染，跳过 SAM 和 H3。它在本共享目录使用 `.venv-sam3` 的 Transformers 及本地 Qwen2.5-VL 3B 权重，无需 API 密钥。
+
+```bash
+.venv/bin/python -m scripts.make_ball_cloud
+OMP_NUM_THREADS=16 bash run_full_inference.sh --coding-agent vlm --devices '' \
+    --image inputs/ball.jpg --scene examples/sam3d_ball.json \
+    --sam3d-cloud basketball=outputs/synthetic_ball.npz \
+    --prompt '篮球从静止开始竖直下落，初始线速度和角速度都为零。仅在篮球第二次触碰桌面时，给篮球一个沿世界坐标 +X 方向的 0.12 N·s 冲量，使它向右滚动。' \
+    --samples 512 --draft-only --out outputs/vlm_cpu_example
+```
+
+结果位于 `outputs/vlm_cpu_example/`。检查 `program.py` 是否同时将球的初始线速度和角速度设为零。场景自带的自旋会在第一次碰撞时引起横移。再检查 `program.events.json`，冲量应在 `contacts.json` 第二次触桌后的一个物理子步触发。
+
+若已有相机坐标系的重建，将 `--sam3d-cloud` 中的文件换成实际的 `raw/object_000.npz`。已有物体局部米制的 3DGS 时，改用 `--asset basketball=/path/to/ball.npz` 或传入同坐标系的 PLY。无外部服务且指定 `--devices ''` 或 `--vlm-python /path/to/python` 时，使用 Transformers 子进程，可用 `--planner-model` 指定本地模型目录。默认超时 900 秒，可用 `--coding-timeout` 修改。
+
+### 检查与读取动态高斯
+
+| 文件 | 内容 |
+| --- | --- |
+| `program.input.json` | 编程阶段使用的场景、提示词和 `gaussian_bindings`。按 ID 记录点数、平均 RGB、局部米制范围及初始投影框。范围取各高斯沿轴两个标准差的包围盒，投影框按 0–1000 归一化，未扣除遮挡 |
+| `program.py`、`program.usage.json` | 通过白名单解析的程序、模型、图像使用情况及请求用量 |
+| `program.events.json`、`contacts.json` | 执行过的控制指令和实际碰撞起点 |
+| `dynamic_gaussians.npz` | 一份物体局部高斯及每帧刚体位姿。使用程序渲染 `hybrid` 时生成，可独立读取 |
+
+```python
+from code2image.dynamic_gaussians import load_dynamic
+
+motion = load_dynamic("outputs/vlm_cpu_example/dynamic_gaussians.npz")
+print(motion.ids, motion.fps)
+ball = motion.frame(30, "basketball")
+print(ball.means.shape, ball.covariances.shape)
+world = motion.frame(30)  # 同一帧的全部物体，保留未打光的原始颜色
+```
+
+## 用 GPT 生成物理程序
+
+在 Bash 里设置 `OPENAI_API_KEY`。已有环境变量时跳过前两行。使用 [OpenAI Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)，`gpt6.2-sol-medium` 对应[官方模型](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra) `gpt-6.2-sol` 和 `reasoning.effort=medium`。只写 `--coding-agent` 也会使用这个预设。未开启时沿用原流程。
+
+```bash
+read -rsp 'OpenAI API key> ' OPENAI_API_KEY && echo
+export OPENAI_API_KEY
+
+bash run_full_inference.sh --coding-agent gpt6.2-sol-medium --check
+bash run_full_inference.sh --coding-agent gpt6.2-sol-medium \
+    --image inputs/ball.jpg \
+    --prompt '篮球竖直下落，第二次触桌时才受到一个向右的短促推力。' \
+    --out outputs/ball_gpt
+```
+
+默认分两次请求。第一次将提示词和原图发给 GPT，生成实例框和初始场景。SAM 3D 重建配准后，第二次发送原图、提示词、配准后的场景与高斯统计，让 GPT 针对实际物体编写程序。不会上传逐点的高斯数组。
+
+- 用 `--scene` 跳过规划，或指定 `--planner-url` / `--planner-model` 让原有 VLM 负责规划。这两种情况下 GPT 写程序时默认不接收图片，传 `--coding-image` 才会将原图一并发给 GPT。使用外部 VLM 时，原图会发往该 VLM。`--masks-only` 在编程前停止。`--draft` 直接复用视频，不能同时指定编程选项。
+- 如需兼容网关，设置 `OPENAI_BASE_URL` 或传 `--coding-base-url https://gateway.example/v1`。仅支持 Chat Completions 的网关加 `--coding-api chat`。若网关要求原样发送带档位的模型名，另加 `--coding-model gpt6.2-sol-medium`。出于密钥保护考虑，HTTP 仅可用于本机回环地址。
+- 每个生成阶段默认允许一次校验失败后的修正请求。用 `--coding-repairs 0` 关闭，`--coding-timeout` 设置单次请求超时秒数。网络失败不会自动重试。`--check` 仅检查配置和本地依赖，不请求 API，也不验证账号的模型访问权限。
+
+只想验证 GPT 写程序和 CPU 仿真时，可以用已知场景，跳过 SAM、Qwen 和 H3。下例通常只需一次 GPT 请求。
+
+```bash
+bash run_baseline_8gpu.sh --coding-agent --scene examples/bounce.json \
+    --prompt '篮球竖直下落，第二次触桌时才受到一个向右的短促推力。' \
+    --devices '' --draft-only --out outputs/code_test
+```
+
+检查 `outputs/code_test/bounce/program.py` 和 `program.events.json`，分别是通过校验的程序和仿真实际执行的动作。程序调用记录保存在 `program.usage.json`，使用 GPT 规划时另有 `planned.usage.json`。完整入口的这些产物直接位于 `--out`。
+
+### 回放与事件语义
+
+程序使用[受限的 Python 调用语法](code2image/program.py)。解释器只解析允许的指令和字面量，不使用 `exec` 或 `eval`。请把文件交给 `--program` 运行。可覆盖初始线速度、角速度，固定或释放物体，按时间或第 N 次接触施加冲量与持续力。接触开始后一个物理子步执行，持续接触只计一次。接触未发生时不会执行对应动作。语法和物体校验通过后，仍应结合 `contacts.json` 与草稿检查动作是否符合提示词。
+
+```python
+initial_velocity("basketball", [0, 0, 0])
+initial_angular_velocity("basketball", [0, 0, 0])
+on_contact("basketball", "table", 2, impulse("basketball", [0.12, 0, 0]))
+```
+
+还可以通过 `at(0.1, torque("basketball", [0, 0.05, 0], 0.2))` 在 0.1 秒时施加持续 0.2 秒的世界坐标力矩，单位 N·m。`force_at("basketball", [1, 0, 0], [0, 0, 0.12], 0.1)` 可作为 `at` 或 `on_contact` 的动作。在质心上方的物体局部点施加世界坐标系中的力，施力点随刚体旋转。
+
+下面的命令无需 API 密钥或 GPU。第一条运行随仓库提供的程序，第二条回放前面 GPT 生成的程序，第三条回放本地 VLM 生成的程序。重放时保持 `--samples` 与原 `manifest.json` 一致。如果原场景使用了重建资产，还应从其中的 `assets` 读取路径并逐项加上 `--asset ID=PATH`。
+
+```bash
+.venv/bin/python -m code2image run examples/bounce.json \
+    --program examples/second_bounce.phys --out outputs/second_bounce
+
+.venv/bin/python -m code2image run outputs/code_test/bounce/scene.json \
+    --program outputs/code_test/bounce/program.py --out outputs/code_replay
+
+.venv/bin/python -m code2image run outputs/vlm_cpu_example/scene.json \
+    --program outputs/vlm_cpu_example/program.py --samples 512 \
+    --asset basketball=outputs/vlm_cpu_example/registered/object_000.npz --out outputs/vlm_replay
+```
+
+## 8 卡批量推理
 
 在单机 8 卡节点的仓库根目录执行。主程序使用 `requirements.txt` 中的依赖，优先使用本仓库的 `.venv/bin/python`，也可通过 `PYTHON` 指定解释器。另需带 MiniMax-H3 支持的 [SGLang Diffusion](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/MiniMax/MiniMax-H3.mdx)。如果 `sglang` 不在 PATH 里，把 `SGLANG_BIN` 设成该环境中 `sglang` 的绝对路径。
 
@@ -41,9 +206,11 @@ bash run_baseline_8gpu.sh --draft outputs/bounce/hybrid.mp4 \
     --draft outputs/roll/hybrid.mp4 --out outputs/refined
 ```
 
-只给 `--prompt` 时，先在第一张可见 GPU 上用 SGLang 加载共享盘的 `Qwen3-VL-8B-Instruct`，缺少本地目录时使用对应的 Hugging Face 模型 ID。可传 `--image` 作为规划参考。规划完成后释放该服务，再开始分布式视频推理。生成的场景保存在 `--out` 下的 `planned.json`，最终视频为 `prompt/final.mp4`。如有现成模型服务，使用 `--planner-url http://127.0.0.1:8000/v1 --planner-model YOUR_VLM`。
+两个入口的本地规划器依次查找共享盘上有配置和权重的 `Qwen3-VL-8B-Instruct`、`Qwen3-VL-30B-A3B-Instruct`，未找到时使用 8B 的 Hugging Face 模型 ID。8B 默认用第一张可见卡，30B 在至少两张卡可用时默认用前两张。可用 `--planner-model`、`--planner-tp` 和 `--planner-sglang` 单独指定。规划结束后释放本地服务。批量入口用 `--prompt` 规划时，场景保存在 `--out` 下的 `planned.json`，最终视频为 `prompt/final.mp4`。
 
-传 `--scene` 或 `--draft` 时，`--prompt` 只覆盖 H3 描述。省略该参数会读取场景的 `prompt` 或草稿旁的 `manifest.json`。可重复指定同类输入，每条成片写入以文件名命名的子目录，`hybrid.mp4` 使用其父目录名。重复运行会重新生成同名文件，比较不同配置时请换 `--out`。
+传入 `--image` 后，规划器可以看到图片，H3 同时接收原图作为外观参考、草稿作为运动参考。只在显式加 `--sam3d` 时执行重建。`--scene` 或 `--draft` 跳过规划，同样可以给 H3 传 `--image`。使用外部服务时请确保服务能读取对应的参考文件。
+
+传 `--scene` 或 `--draft` 时，`--prompt` 覆盖 H3 描述。使用 `--scene --coding-agent` 时同一提示词也会用于编写运动程序。省略该参数会读取场景的 `prompt` 或草稿旁的 `manifest.json`。可重复指定同类输入，每条成片写入以文件名命名的子目录，`hybrid.mp4` 使用其父目录名。重复运行会重新生成同名文件，比较不同配置时请换 `--out`。
 
 新生成的参考视频使用 512×288，5 秒档为 124 帧。内置示例按时长调整初速度，滚动球保持 (v = rω)。显式传入 JSON 时保留其物理参数，按目标时长重新模拟，需留意运动物体是否出画。传入现有 MP4 时直接使用源文件。H3 可能改变镜头、动作或接触时刻，尤其当原草稿较短时。
 
@@ -111,7 +278,7 @@ bash run_baseline.sh
 - 默认每视频帧 40 个物理子步。小而快的物体可以调大 `substeps` 减少穿透。复合刚体的转动惯量由 PyBullet 近似。当前仅支持刚体和固定相机。
 - 稠密外观默认在球面和盒子表面采样，`--samples` 控制每个物体最大部件的目标数量，其他部件按表面积分配。每帧更新 `μ = R μ₀ + p`、`Σ = R Σ₀ Rᵀ`，统一按相机中心深度排序。大范围高斯的遮挡可能不准确。
 
-用 `--asset` 为指定物体替换稠密外观，可重复指定。碰撞几何仍由 JSON 提供。文件需要按物体分割、对齐局部原点与轴向、换算到米。程序不自动重建或配准资产。
+用 `--asset` 为指定物体替换稠密外观，可重复指定。碰撞几何仍由 JSON 提供。此选项接收已按物体分割、对齐局部原点与轴向、换算到米的资产。要自动配准相机坐标系下的点云，请用 [`baseline --sam3d --sam3d-cloud`](docs/sam3d.md)。
 
 ```bash
 .venv/bin/python -m code2image run examples/bounce.json --out outputs/custom \

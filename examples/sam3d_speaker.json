@@ -1,0 +1,24 @@
+{
+  "prompt": "固定镜头。长椅左侧的黑色音箱保持直立，在平坦的地面上向右滑动，逐渐减速直至停下。保留原图中的环境和光线。",
+  "camera": {"eye": [0, -4, 0.9], "target": [0, 0, 0.9], "fov_y": 32},
+  "objects": [
+    {
+      "id": "speaker",
+      "bbox_2d": [182, 672, 244, 890],
+      "position": [-1.17, 0, 0.25],
+      "resting_on": "ground",
+      "material": "generic",
+      "mass": 6,
+      "friction": 0.03,
+      "initial_velocity": [0.5, 0, 0],
+      "gaussians": [{"shape": "box", "scale": [0.125, 0.125, 0.25]}]
+    },
+    {
+      "id": "ground",
+      "static": true,
+      "friction": 0.4,
+      "position": [0, 0, -0.04],
+      "gaussians": [{"shape": "box", "scale": [3, 1.25, 0.04], "color": [0.52, 0.5, 0.48]}]
+    }
+  ]
+}

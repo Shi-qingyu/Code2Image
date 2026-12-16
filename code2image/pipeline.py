@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from .appearance import Cloud, dense_cloud, sparse_cloud, world_arrays
+from .dynamic_gaussians import save_dynamic
 from .experiment import disk_mask, rgb_difference, spin_control
 from .geometry import backdrop, camera_matrices, spheres
 from .mesh import MeshRenderer
@@ -36,7 +37,9 @@ def _save_state(out, scene, tr, view, K):
     write_json(out / "contacts.json", tr.contacts)
 
 
-def _clouds(scene, modes, samples, assets):
+def prepare_clouds(scene, modes, samples, assets):
+    if samples < 32:
+        raise ValueError("samples must be at least 32")
     unknown = assets.keys() - {o.id for o in scene.objects}
     if unknown:
         raise ValueError(f"unknown asset object ids: {sorted(unknown)}")
@@ -55,18 +58,19 @@ def _clouds(scene, modes, samples, assets):
     return clouds
 
 
-def run(scene, out, *, modes=("hybrid",), samples=4096, assets=None, compare_spin=None):
+def run(scene, out, *, modes=("hybrid",), samples=4096, assets=None, compare_spin=None,
+        program=None, clouds=None):
     if not modes or set(modes) - set(MODES) or len(set(modes)) != len(modes):
         raise ValueError(f"choose distinct modes from {MODES}")
-    if samples < 32:
-        raise ValueError("samples must be at least 32")
+    if compare_spin and program is not None:
+        raise ValueError("--compare-spin uses an uncontrolled trajectory and cannot take --program")
     assets = assets or {}
     out = Path(out)
     view, K = camera_matrices(scene)
     bg = backdrop(scene)
-    dense = _clouds(scene, modes, samples, assets)
+    dense = prepare_clouds(scene, modes, samples, assets) if clouds is None else clouds
     sparse = [sparse_cloud(obj) for obj in scene.objects]
-    trajectory = simulate(scene)
+    trajectory = simulate(scene, program=program)
     runs = {out: trajectory}
     if compare_spin:
         idx, control, delta = spin_control(scene, trajectory, compare_spin)
@@ -84,6 +88,13 @@ def run(scene, out, *, modes=("hybrid",), samples=4096, assets=None, compare_spi
     }
     for folder, tr in runs.items():
         _save_state(folder, scene, tr, view, K)
+    if program is not None:
+        (out / "program.py").write_text(program.source, encoding="utf-8")
+        write_json(out / "program.events.json", trajectory.events)
+        manifest.update(program="program.py", events="program.events.json")
+        if "hybrid" in modes:
+            save_dynamic(out / "dynamic_gaussians.npz", scene, dense, trajectory)
+            manifest["dynamic_gaussians"] = "dynamic_gaussians.npz"
     write_json(out / "scene.json", asdict(scene))
     with ExitStack() as stack:
         meshes = {m: stack.enter_context(MeshRenderer(scene, view, K, m == "mesh"))

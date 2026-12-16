@@ -1,0 +1,4 @@
+# Drop vertically. The push is conditional on an actual second contact.
+initial_velocity("basketball", [0, 0, 0])
+initial_angular_velocity("basketball", [0, 0, 0])
+on_contact("basketball", "table", 2, impulse("basketball", [0.12, 0, 0]))

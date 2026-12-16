@@ -12,20 +12,28 @@ REFERENCE_PREFIX = (
     "Use <Video 1> as the motion reference. Preserve the timing and trajectories "
     "while rendering the scene described below.\n"
 )
+IMAGE_PREFIX = (
+    "Use <Picture 1> for object identity, textures, lighting and background.\n"
+)
 
 
 def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
-            reference: Path | None = None) -> dict:
-    """Build either arm without requiring the draft to exist during a dry run."""
+            reference: Path | None = None, *, image_reference: Path | None = None) -> dict:
+    """Build a request without requiring reference files to exist during a dry run."""
     if not 4 <= seconds <= 15 or steps < 1:
         raise ValueError("H3 requires 4–15 seconds and a positive step count")
     conditions = []
+    prefix = ""
+    if image_reference is not None:
+        prefix += IMAGE_PREFIX
+        conditions.append({"type": "image", "role": "reference",
+                           "uri": image_reference.resolve().as_uri()})
     if reference is not None:
-        caption = REFERENCE_PREFIX + caption
+        prefix += REFERENCE_PREFIX
         conditions.append({"type": "video", "role": "reference",
                            "uri": reference.resolve().as_uri()})
     return {
-        "model": model, "prompt": caption, "seed": seed,
+        "model": model, "prompt": prefix + caption, "seed": seed,
         "task": "ref2va" if conditions else "t2va", "conditions": conditions,
         "seconds": seconds,
         "target": {"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": seconds},
@@ -36,11 +44,12 @@ def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
 
 def generate(base_url: str, model: str, caption: str, seed: int, seconds: int,
              steps: int, output: Path, *, reference: Path | None = None,
-             timeout: float = 3600) -> None:
+             image_reference: Path | None = None, timeout: float = 3600) -> None:
     """Submit one job, wait for completion and fetch the MP4 on a shared filesystem."""
-    body = payload(model, caption, seed, seconds, steps, reference)
-    if reference is not None and not reference.is_file():
-        raise FileNotFoundError(reference)
+    body = payload(model, caption, seed, seconds, steps, reference, image_reference=image_reference)
+    for path in (image_reference, reference):
+        if path is not None and not path.is_file():
+            raise FileNotFoundError(path)
     endpoint = base_url.rstrip("/") + "/v1/videos"
     deadline = time.monotonic() + timeout
 
