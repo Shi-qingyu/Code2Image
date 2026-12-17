@@ -1,0 +1,7 @@
+# Reuse the same reconstruction, substituting a soft solid ball on a rigid table.
+gravity([0, 0, -9.81])
+body("table", gs.materials.Rigid, fixed=True, friction=0.5)
+body("basketball", gs.materials.MPM.Elastic, density=960, young=42000, poisson=0.32)
+at(0, hold("basketball"))
+at(0.4, release("basketball"))
+at(0.4, velocity("basketball", [0.15, 0, 0]))

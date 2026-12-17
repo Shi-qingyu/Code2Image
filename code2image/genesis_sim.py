@@ -1,0 +1,391 @@
+"""Headless Genesis 0.3.14 worker. Input is scene and action data, never Python source.
+
+One scene.step is one physics tick, so short contacts between output frames can
+trigger actions. Distances are metres, times seconds and vectors world-space.
+"""
+
+from itertools import combinations
+import json
+import logging
+import math
+from pathlib import Path
+import sys
+
+import genesis as gs
+import numpy as np
+import torch
+
+
+def _tensor(x):
+    return torch.as_tensor(x, device=gs.device, dtype=gs.tc_float)
+
+
+def _numpy(x):
+    return x.detach().cpu().numpy()
+
+
+def _fixed(body):
+    return body["solver"] == "static" or body["fixed"]
+
+
+def _morph(obj, fixed):
+    pos, size = tuple(obj["position"]), tuple(obj["size"])
+    if obj["shape"] == "plane":
+        if not fixed:
+            raise ValueError("Genesis planes must be static")
+        return gs.morphs.Plane(pos=pos)
+    if obj["shape"] == "sphere":
+        return gs.morphs.Sphere(pos=pos, radius=size[0] / 2, fixed=fixed)
+    if obj["shape"] == "box":
+        return gs.morphs.Box(pos=pos, size=size, fixed=fixed)
+    if obj["shape"] == "mesh" and obj["mesh"]:
+        # Registration already put this OBJ in metres with Z up and a local origin.
+        return gs.morphs.Mesh(file=obj["mesh"], pos=pos, fixed=fixed, file_meshes_are_zup=True)
+    raise ValueError(f"{obj['id']}: missing mesh or unsupported shape {obj['shape']}")
+
+
+def _material(body, cls, *, couple_mpm):
+    if body["solver"] != "mpm":
+        # Rigid contacts use _bounce. Only a mixed scene needs the MPM coupling law.
+        return cls(rho=body["density"], friction=body["friction"], needs_coup=couple_mpm,
+                   coup_friction=body["friction"],
+                   coup_restitution=body["restitution"] if couple_mpm else 0.0)
+    if body["mass"] is not None or _fixed(body):
+        raise ValueError("Use density for MPM and hold/release events to pin it")
+    kwargs = dict(E=body["young"], nu=body["poisson"], rho=body["density"], sampler="regular")
+    if body["material"] == "plastic":
+        kwargs.update(use_von_mises=True, von_mises_yield_stress=body["yield_stress"])
+    elif body["material"] == "sand":
+        kwargs["friction_angle"] = body["friction_angle"]
+    return cls(**kwargs)
+
+
+def _domain(job):
+    """Allow for a three-cell MPM boundary and room outside the initial object bounds."""
+    if job.get("mpm_bounds") is not None:
+        return job["mpm_bounds"]
+    extents, levels = [], []
+    for obj in job["scene"]["objects"]:
+        if obj["shape"] == "plane":
+            levels.append(obj["position"][2])
+        else:
+            center, half = np.array(obj["position"]), np.array(obj["size"]) / 2
+            extents.extend((center - half, center + half))
+    lo, hi = np.min(extents, axis=0), np.max(extents, axis=0)
+    lo[2] = min([lo[2], *levels])
+    pad = max(0.3, 6 / job["grid_density"], 4 * job["particle_size"])
+    return lo - pad, hi + pad
+
+
+def _build(job, material_types):
+    bodies = job["program"]["bodies"]
+    fps, steps = job["scene"]["fps"], job["substeps"]
+    soft = [b for b in bodies.values() if b["solver"] == "mpm"]
+    options = {}
+    if soft:
+        lower, upper = _domain(job)
+        density = job["grid_density"]
+        options["mpm_options"] = gs.options.MPMOptions(
+            grid_density=density, particle_size=job["particle_size"],
+            lower_bound=tuple(lower), upper_bound=tuple(upper))
+        # Genesis suggests dt <= 0.02 * dx. Further limit it for stiff materials.
+        for b in soft:
+            nu = b["poisson"]
+            speed = math.sqrt(b["young"] * (1 - nu) / (b["density"] * (1 + nu) * (1 - 2 * nu)))
+            speed += math.dist(b["velocity"], (0, 0, 0))
+            steps = max(steps, math.ceil(density / fps * max(50, speed / 0.4)))
+    dt = 1.0 / (fps * steps)
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(dt=dt, substeps=1, gravity=tuple(job["program"]["gravity"])),
+        coupler_options=gs.options.LegacyCouplerOptions(rigid_mpm=bool(soft)),
+        profiling_options=gs.options.ProfilingOptions(show_FPS=False),
+        show_viewer=False, **options)
+    materials = dict(rigid=gs.materials.Rigid, elastic=gs.materials.MPM.Elastic,
+                     plastic=gs.materials.MPM.ElastoPlastic, sand=gs.materials.MPM.Sand,
+                     liquid=gs.materials.MPM.Liquid)
+    entities = {}
+    for obj in job["scene"]["objects"]:
+        name = obj["id"]
+        b = bodies[name]
+        cls = material_types[name] if material_types is not None else materials[b["material"]]
+        entities[name] = scene.add_entity(
+            morph=_morph(obj, _fixed(b)), material=_material(b, cls, couple_mpm=bool(soft)),
+            vis_mode="particle" if b["solver"] == "mpm" else "visual")
+    # Genesis 0.3.14 eagerly builds an EGL renderer even with show_viewer=False.
+    # Rasterizer.build() returns early with no context. Detach only this scene's
+    # camera rasterizer, leaving the visualizer's own context and lifecycle intact.
+    # All video frames and controls are rendered separately by genesis_render.
+    vis = scene.visualizer
+    if vis.viewer is None and not vis.cameras:
+        vis.rasterizer._context = None
+    scene.build(n_envs=0)
+    return scene, entities, steps, dt
+
+
+def _arms(entity):
+    pos = entity.get_particles_pos()
+    return pos - pos.mean(0)
+
+
+def _initialize(entities, bodies, particle_size):
+    masses = {}
+    for name, e in entities.items():
+        b = bodies[name]
+        if _fixed(b):
+            continue
+        if b["solver"] == "mpm":
+            # Genesis uses rho * particle_size**3 as each particle's physical mass.
+            masses[name] = e.n_particles * b["density"] * particle_size**3
+            r = _arms(e)
+            angular = _tensor(b["angular_velocity"]).expand_as(r)
+            e.set_particles_vel(_tensor(b["velocity"]) + torch.linalg.cross(angular, r))
+        else:
+            if b["mass"] is not None:
+                e.set_mass(float(b["mass"]))
+            masses[name] = float(e.get_mass())
+            # Initial axes are identity. Free joints have 3 linear and 3 angular DOFs.
+            e.set_dofs_velocity(_tensor([*b["velocity"], *b["angular_velocity"]]))
+    return masses
+
+
+def _save_frame(folder, frame, bodies, entities):
+    data = {}
+    for name, e in entities.items():
+        if bodies[name]["solver"] == "mpm":
+            state = e.get_state()
+            data[name + "__particles"] = _numpy(state.pos).reshape(-1, 3)
+            # The solver's constitutive F includes the material-specific projection
+            # (e.g. volume-only for liquid). Preserve particle ordering across frames.
+            data[name + "__F"] = _numpy(state.F).reshape(-1, 3, 3)
+            # 0.3.14 retains every query for backward(). This worker is forward-only.
+            e._queried_states.clear()
+        else:
+            data[name + "__pos"] = _numpy(e.get_pos()).reshape(3)
+            data[name + "__rot"] = _numpy(gs.utils.geom.quat_to_R(e.get_quat())).reshape(3, 3)
+    for key, value in data.items():
+        if not np.isfinite(value).all():
+            raise FloatingPointError(f"{key} diverged at frame {frame}. Increase physics substeps.")
+    np.savez(folder / f"{frame:05d}.npz", **data)
+
+
+def _change_velocity(e, soft, vector, *, additive):
+    """Change the linear velocity while retaining spin and internal particle motion."""
+    if soft:
+        velocity = e.get_particles_vel()
+        delta = vector if additive else vector - velocity.mean(0)
+        e.set_particles_vel(velocity + delta)
+    else:
+        velocity = e.get_dofs_velocity().clone()
+        velocity[:3] = velocity[:3] + vector if additive else vector
+        e.set_dofs_velocity(velocity)
+
+
+def _mpm_wrench(e, mass, force, torque, dt):
+    # Distribute the angular impulse about the current particle centroid using
+    # the point-mass inertia tensor. A pure couple adds no net translation.
+    dv = force * (dt / mass)
+    if torque is not None:
+        r = _arms(e)
+        moment = r.T @ r
+        inertia = (torch.eye(3, device=r.device) * moment.trace() - moment) * (mass / len(r))
+        dw = torch.linalg.pinv(inertia, hermitian=True) @ (torque * dt)
+        dv = dv + torch.linalg.cross(dw.expand_as(r), r)
+    e.set_particles_vel(e.get_particles_vel() + dv)
+
+
+def _normal(a, b, objects, entities, contact):
+    """One representative contact normal, oriented from b towards a."""
+    if objects[b]["shape"] == "plane":
+        return _tensor([0, 0, 1])
+    if objects[a]["shape"] == "plane":
+        return _tensor([0, 0, -1])
+    pa, pb = entities[a].get_pos(), entities[b].get_pos()
+    delta = pa - pb
+    if "normal" in contact:
+        normal = contact["normal"].mean(0)
+    elif objects[a]["shape"] == "sphere":
+        normal = pa - contact["position"].mean(0)
+    elif objects[b]["shape"] == "sphere":
+        normal = contact["position"].mean(0) - pb
+    else:
+        # Some collider builds report only the resultant reaction.
+        sign = torch.where(contact["link_a"] == entities[a].base_link_idx, 1, -1)
+        normal = (sign.reshape(-1, 1) * contact["force_a"]).sum(0)
+    normal = torch.where(normal.norm() > 1e-8, normal, delta)
+    normal = torch.where(normal.dot(delta) < 0, -normal, normal)
+    return normal / normal.norm().clamp_min(1e-8)
+
+
+class _Simulation:
+    def __init__(self, job, scene, entities, steps, dt):
+        self.scene, self.entities = scene, entities
+        self.steps, self.dt = steps, dt
+        self.bodies = job["program"]["bodies"]
+        self.objects = {obj["id"]: obj for obj in job["scene"]["objects"]}
+        self.soft = {k for k, b in self.bodies.items() if b["solver"] == "mpm"}
+        self.masses = _initialize(entities, self.bodies, job["particle_size"])
+        self.held = {}
+        self.active = []
+        self.pending = dict(enumerate(job["program"]["events"]))
+        self.controlled = set()
+        self.contacting = set()
+        self.counts = {pair: 0 for pair in combinations(sorted(self.objects.keys() - self.soft), 2)
+                       if any(k in self.masses for k in pair)}
+        for ev in self.pending.values():
+            if ev["target"] not in self.masses:
+                raise ValueError(f"Cannot control fixed body {ev['target']}")
+            if ev["contact"] and tuple(sorted(ev["contact"][:2])) not in self.counts:
+                raise ValueError("Contact triggers require two rigid bodies, at least one movable")
+            if ev["action"] in ("force", "torque") and ev["duration"] <= 0:
+                raise ValueError("A force or torque needs a positive duration")
+        self.log = dict(dt=dt, substeps=steps, masses_kg=self.masses, events=[], contacts=[])
+
+    def _pin(self, name):
+        # Enforce a world-space pose/particle constraint at every physics tick.
+        target, _ = self.held[name]
+        e = self.entities[name]
+        if name in self.soft:
+            e.set_particles_pos(target)
+            e.set_particles_vel(torch.zeros_like(target))
+        else:
+            e.set_qpos(target, zero_velocity=True)
+
+    def triggers(self, tick):
+        t = tick * self.dt
+        for name, (_, stop) in list(self.held.items()):
+            if stop <= t + 1e-10:
+                del self.held[name]
+        for index, ev in list(self.pending.items()):
+            if ev["contact"]:
+                a, b, number = ev["contact"]
+                if self.counts[tuple(sorted((a, b)))] < number:
+                    continue
+            elif ev["time"] > t + 1e-10:
+                continue
+            name, action = ev["target"], ev["action"]
+            e = self.entities[name]
+            stop = t + ev["duration"]
+            if action == "release":
+                self.held.pop(name, None)
+            elif action == "hold":
+                target = e.get_particles_pos() if name in self.soft else e.get_qpos()
+                self.held[name] = (target.clone(), stop if ev["duration"] > 0 else math.inf)
+                self._pin(name)
+            elif name in self.held:
+                raise ValueError(f"Release {name} before applying {action} at t={t:g}")
+            elif action == "impulse":
+                _change_velocity(e, name in self.soft, _tensor(ev["vector"]) / self.masses[name],
+                                 additive=True)
+            elif action == "velocity" and not ev["duration"]:
+                _change_velocity(e, name in self.soft, _tensor(ev["vector"]), additive=False)
+            elif action in ("force", "torque", "velocity"):
+                self.active.append((stop, name, action, _tensor(ev["vector"])))
+            else:
+                raise ValueError(f"Unknown action {action!r}")
+            del self.pending[index]
+            self.log["events"].append(dict(index=index, event=ev, fired_at=t, frame=tick / self.steps))
+
+    def _drive(self, t):
+        self.active = [item for item in self.active if item[0] > t + 1e-10]
+        forces, torques = {}, {}
+        for stop, name, action, vector in self.active:
+            if name in self.held:
+                continue
+            if action == "velocity":
+                _change_velocity(self.entities[name], name in self.soft, vector, additive=False)
+                continue
+            # Preserve integrated impulse when a duration ends inside this step.
+            target = forces if action == "force" else torques
+            target[name] = target.get(name, 0) + vector * min(1.0, (stop - t) / self.dt)
+        driven = forces.keys() | torques.keys()
+        for name in self.controlled | driven:
+            e = self.entities[name]
+            force = forces.get(name, _tensor([0, 0, 0]))
+            torque = torques.get(name)
+            if name in self.soft:
+                _mpm_wrench(e, self.masses[name], force, torque, self.dt)
+            else:
+                # The angular DOFs of a free joint rotate with the link.
+                local = gs.utils.geom.quat_to_R(e.get_quat()).T @ torque if torque is not None else force * 0
+                e.control_dofs_force(torch.cat((force, local)))
+        # Rigid controls persist in Genesis. Reset them on the first inactive tick.
+        self.controlled = driven - self.soft
+
+    def _bounce(self, pair, contact, before):
+        # coup_restitution handles MPM coupling only. For a fresh rigid impact
+        # correct just the *missing* normal separation speed after Genesis's
+        # contact solve. This center-of-mass correction leaves spin to Genesis.
+        a, b = pair
+        coef = max(self.bodies[k]["restitution"] for k in pair)
+        if coef <= 0:
+            return 0.0
+        normal = _normal(a, b, self.objects, self.entities, contact)
+        inv = {k: 1 / self.masses[k] if k in self.masses and k not in self.held else 0 for k in pair}
+        if not sum(inv.values()):
+            return 0.0
+        initial, final = 0.0, 0.0
+        for name, sign in ((a, 1), (b, -1)):
+            if inv[name]:
+                initial += sign * float(normal.dot(before[name]))
+                final += sign * float(normal.dot(self.entities[name].get_vel()))
+        if initial >= -0.1:
+            return 0.0
+        impulse = max(0.0, -coef * initial - final) / sum(inv.values())
+        for name, sign in ((a, 1), (b, -1)):
+            if impulse and inv[name]:
+                dv = normal * (sign * impulse * inv[name])
+                _change_velocity(self.entities[name], False, dv, additive=True)
+        return impulse
+
+    def advance(self, tick):
+        self._drive(tick * self.dt)
+        moving = self.masses.keys() - self.soft - self.held.keys()
+        before = {k: self.entities[k].get_vel().clone() for k in moving} if self.counts else {}
+        self.scene.step(update_visualizer=False)
+        # Read all pairs before changing any velocities or constrained poses.
+        current = set()
+        arrivals = {}
+        for pair in self.counts:
+            a, b = pair
+            contact = self.entities[a].get_contacts(with_entity=self.entities[b])
+            if len(contact["geom_a"]):
+                current.add(pair)
+                if pair not in self.contacting:
+                    arrivals[pair] = contact
+        for pair, contact in arrivals.items():
+            self.counts[pair] += 1
+            impulse = self._bounce(pair, contact, before)
+            self.log["contacts"].append(dict(pair=pair, number=self.counts[pair],
+                                             time=(tick + 1) * self.dt, normal_impulse_correction=impulse))
+        self.contacting = current
+        for k in self.held:
+            self._pin(k)
+
+
+def simulate(job, material_types=None):
+    """Run one deterministic-seed job in a fresh Genesis process."""
+    out = Path(job["out"])
+    folder = out / "motion"
+    folder.mkdir(parents=True, exist_ok=True)
+    backend = {"gpu": gs.gpu, "cpu": gs.cpu}[job["backend"]]
+    gs.init(backend=backend, seed=job["seed"], logging_level=logging.WARNING)
+    try:
+        world = _Simulation(job, *_build(job, material_types))
+        frames, steps = job["scene"]["frames"], world.steps
+        print(f"Genesis: {frames} frames, {steps} ticks/frame, dt={world.dt:g}s", flush=True)
+        last = (frames - 1) * steps
+        for tick in range(last + 1):
+            world.triggers(tick)
+            if tick % steps == 0:
+                _save_frame(folder, tick // steps, world.bodies, world.entities)
+            if tick < last:
+                world.advance(tick)
+        world.log["unfired"] = [dict(index=i, event=ev) for i, ev in world.pending.items()]
+        (out / "events.json").write_text(json.dumps(world.log, indent=2, allow_nan=False) + "\n")
+        return world.log
+    finally:
+        gs.destroy()
+
+
+if __name__ == "__main__":
+    simulate(json.load(sys.stdin))

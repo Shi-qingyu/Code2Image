@@ -1,0 +1,4 @@
+# Isolated Python 3.11/3.12 worker. Use a CUDA build of torch on the GPU node.
+torch>=2.8,<3
+genesis-world==0.3.14
+numpy>=1.26.4

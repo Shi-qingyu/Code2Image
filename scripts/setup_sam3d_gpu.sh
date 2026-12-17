@@ -13,6 +13,7 @@ bash scripts/setup_sam3d_gpu.sh --check  Validate an existing interpreter and GP
 SAM3D_ENV sets the Conda prefix (default <project>/.venv-sam3d).
 SAM3D_PYTHON overrides the interpreter in --check mode only.
 SAM3D_REPO, SAM3D_CONFIG, CONDA_EXE and MAX_JOBS are optional.
+CUDA targets are detected from visible devices. SAM3D_CUDA_ARCH_LIST overrides this.
 HELP
     exit 0
 fi
@@ -41,6 +42,23 @@ if [[ -n "${LD_LIBRARY_PATH:-}" ]]; then
     LD_LIBRARY_PATH="$(IFS=:; echo "${clean[*]}")"
     export LD_LIBRARY_PATH
 fi
+
+configure_cuda_build() {
+    # Container images can advertise targets (e.g. 10.0) that torch 2.5's
+    # extension builder rejects. Let PyTorch select the visible SMs and PTX.
+    if [[ -n "${TORCH_CUDA_ARCH_LIST:-}" ]]; then
+        printf 'Ignoring container TORCH_CUDA_ARCH_LIST=%s for SAM 3D\n' "$TORCH_CUDA_ARCH_LIST"
+    fi
+    unset TORCH_CUDA_ARCH_LIST
+    if [[ -n "${SAM3D_CUDA_ARCH_LIST:-}" ]]; then
+        export TORCH_CUDA_ARCH_LIST="$SAM3D_CUDA_ARCH_LIST"
+    fi
+    # Conda-forge puts CUDA headers under targets/, while nvcc is in bin/.
+    local toolkit="${python%/bin/*}"
+    if [[ -f "$toolkit/targets/x86_64-linux/include/cuda_runtime.h" ]]; then
+        export CUDA_HOME="$toolkit" CUDA_INC_PATH="$toolkit/targets/x86_64-linux/include"
+    fi
+}
 
 check_sam3d() {
     [[ -x "$python" ]] || { echo "Missing SAM 3D interpreter: $python" >&2; exit 1; }
@@ -88,6 +106,7 @@ PY
 }
 
 if [[ "${1:-}" == --check || -f "$prefix/.code2image-sam3d-ready" ]]; then
+    configure_cuda_build
     check_sam3d
     exit 0
 fi
@@ -99,7 +118,13 @@ fi
 [[ -x "$conda_exe" ]] || { echo "Set CONDA_EXE to the path to conda." >&2; exit 1; }
 if [[ ! -f "$prefix/conda-meta/history" ]]; then
     [[ ! -e "$prefix" ]] || { echo "Choose a new SAM3D_ENV. $prefix already exists." >&2; exit 1; }
-    CONDA_ALWAYS_YES=true "$conda_exe" env create --prefix "$prefix" --file environments/default.yml
+    # Conda checks configured channels before "env create" reads the YAML.
+    # Pass the upstream flat list of pinned packages to "create" so that
+    # --override-channels also applies to the pre-command hooks on older Conda.
+    mapfile -t specs < <(sed -n '/^dependencies:/,$s/^  - //p' environments/default.yml)
+    (( ${#specs[@]} )) || { echo "No Conda dependencies in environments/default.yml" >&2; exit 1; }
+    "$conda_exe" create --yes --prefix "$prefix" --no-default-packages \
+        --override-channels --channel conda-forge "${specs[@]}"
 fi
 # The compiler activation hooks set variables that are not always defined.
 set +u
@@ -107,11 +132,31 @@ activation="$("$conda_exe" shell.bash activate "$prefix")"
 eval "$activation"
 set -u
 export CUDA_HOME="$prefix" MAX_JOBS="${MAX_JOBS:-4}"
+configure_cuda_build
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 cuda_index=https://download.pytorch.org/whl/cu121
 torch_packages=(torch==2.5.1+cu121 torchvision==0.20.1+cu121 torchaudio==2.5.1+cu121)
 "$python" -m pip install --index-url "$cuda_index" "${torch_packages[@]}"
-"$python" -c 'import torch, sys; sys.exit(0 if torch.cuda.is_available() else "CUDA not available. Rerun on a GPU node.")'
+"$python" - <<'PY'
+import os
+import sys
+import torch
+
+if not torch.cuda.is_available():
+    sys.exit("CUDA not available. Rerun on a GPU node.")
+major, minor = torch.cuda.get_device_capability(0)
+gpu = f"{torch.cuda.get_device_name(0)} (SM {major}.{minor})"
+print(f"SAM 3D: {gpu}, torch {torch.__version__}, "
+      f"TORCH_CUDA_ARCH_LIST={os.getenv('TORCH_CUDA_ARCH_LIST', 'auto')}", flush=True)
+# A visible device alone does not guarantee that this PyTorch wheel can run kernels.
+try:
+    torch.ones(1, device="cuda").add_(1)
+    torch.cuda.synchronize()
+except RuntimeError as exc:
+    sys.exit(f"CUDA kernel failed on {gpu} with torch {torch.__version__}: {exc}\n"
+             "For an unsupported GPU use a compatible GPU node (e.g. H20) or set "
+             "SAM3D_PYTHON to an environment built for this GPU.")
+PY
 
 # Run directly from the official source tree, installing its inference imports
 # without the training, cloud-service and developer tooling extras.

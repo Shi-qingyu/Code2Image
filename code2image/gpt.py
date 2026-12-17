@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 DEFAULT_AGENT = "gpt6.2-sol-medium"
+DEFAULT_MODEL = "gpt-6.2-sol"
 _DEFAULT_URL = "https://api.openai.com/v1"
 _ENDPOINTS = {"responses": "/responses", "chat": "/chat/completions"}
 
@@ -89,17 +90,17 @@ def _output_text(reply, api):
 
 class Client:
     def __init__(self, agent=DEFAULT_AGENT, *, base_url=None, api="responses", timeout=180,
-                 model=None):
+                 model=None, effort="medium"):
         if api not in _ENDPOINTS:
             raise ValueError("GPT API must be 'responses' or 'chat'")
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("GPT timeout must be positive and finite")
         if model is None:
-            model = "gpt-6.2-sol" if agent == DEFAULT_AGENT else agent
+            model = DEFAULT_MODEL if agent == DEFAULT_AGENT else agent
         if not model.strip():
             raise ValueError("Specify a GPT model")
         self.model = model
-        self.effort = "medium"
+        self.effort = effort
         self.api = api
         self.timeout = timeout
         self._url = _base_url(base_url) + _ENDPOINTS[api]
@@ -113,14 +114,18 @@ class Client:
             if image is not None:
                 content = [{"type": "input_text", "text": prompt},
                            {"type": "input_image", "image_url": _image_url(image)}]
-            payload.update(instructions=instructions, reasoning={"effort": self.effort},
-                           store=False, input=[{"role": "user", "content": content}])
+            payload.update(instructions=instructions, store=False,
+                           input=[{"role": "user", "content": content}])
+            if self.effort is not None:
+                payload["reasoning"] = {"effort": self.effort}
         else:
             if image is not None:
                 content = [{"type": "text", "text": prompt},
                            {"type": "image_url", "image_url": {"url": _image_url(image)}}]
-            payload.update(reasoning_effort=self.effort, messages=[
-                {"role": "system", "content": instructions}, {"role": "user", "content": content}])
+            payload["messages"] = [{"role": "system", "content": instructions},
+                                   {"role": "user", "content": content}]
+            if self.effort is not None:
+                payload["reasoning_effort"] = self.effort
 
         request = Request(self._url, data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"})

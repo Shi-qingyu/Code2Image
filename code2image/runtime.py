@@ -1,8 +1,10 @@
 """Keep model subprocesses isolated from the launcher's Python and PyTorch builds."""
 
+import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 
 def worker_environment(executable, devices):
@@ -22,3 +24,13 @@ def worker_environment(executable, devices):
         folder = Path(binary).absolute().parent
         env["PATH"] = os.pathsep.join([str(folder), env.get("PATH", "")])
     return env
+
+
+def run_worker(python, module, job, device, cwd=Path(__file__).resolve().parents[1]):
+    """Launch a model worker without losing the virtualenv interpreter symlink."""
+    executable = Path(shutil.which(str(python)) or python).expanduser().absolute()
+    env = worker_environment(str(executable), device)
+    env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+               GRADIO_ANALYTICS_ENABLED="False", MPLBACKEND="Agg")
+    subprocess.run([str(executable), "-u", "-m", f"code2image.{module}"],
+                   input=json.dumps(job, default=str), text=True, cwd=cwd, env=env, check=True)

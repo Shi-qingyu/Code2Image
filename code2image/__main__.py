@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import baseline, coding, full
+from . import baseline, coding, full, genesis_pipeline
 from .pipeline import MODES, run, write_json
 from .planner import plan
 from .scene import parse_scene
@@ -28,6 +28,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="action", required=True)
     baseline.add_options(commands)
     baseline.add_options(commands, full=True)
+    genesis_pipeline.add_options(commands.add_parser(
+        "genesis", help="Qwen → SAM 3D → Genesis rigid/MPM → gsplat → H3 Ref2VA"))
     render = commands.add_parser("run", help="simulate a scene and render drafts on CPU")
     render.add_argument("scene", type=Path, help="scene JSON")
     render.add_argument("--out", type=Path, required=True)
@@ -61,6 +63,9 @@ def main(argv=None):
             args.asset = _paths(args.asset)
             execute = full.run_full if args.action == "full" else baseline.run_baseline
             execute(args, args.asset)
+        elif args.action == "genesis":
+            args.mask = _paths(args.mask, "--mask")
+            genesis_pipeline.run(args)
         elif args.action == "score":
             if args.video:
                 paths = {str(args.video): args.video}

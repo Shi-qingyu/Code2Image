@@ -1,0 +1,34 @@
+{
+  "camera_pitch": 14,
+  "fov_y": 28,
+  "motion": "The ball falls onto the table and rolls to the right after the bounce.",
+  "constraints": "The table is stationary. The ball starts above it, out of contact.",
+  "objects": [
+    {
+      "id": "basketball",
+      "description": "Orange basketball",
+      "material": "Inflated rubber",
+      "dynamic": true,
+      "reconstruct": true,
+      "shape": "sphere",
+      "bbox_2d": [324, 59, 398, 188],
+      "position": [-0.58, 0, 2.0],
+      "size": [0.28, 0.28, 0.28],
+      "depth": 4.6,
+      "resting_on": null
+    },
+    {
+      "id": "table",
+      "description": "Stationary tabletop",
+      "material": "Painted wood",
+      "dynamic": false,
+      "reconstruct": false,
+      "shape": "box",
+      "bbox_2d": null,
+      "position": [0, 0, 0.8],
+      "size": [2.12, 1.0, 0.084],
+      "depth": 4.7,
+      "resting_on": null
+    }
+  ]
+}

@@ -121,9 +121,25 @@ def _export(output, target):
     return {key: value.tolist() for key, value in pose.items()}
 
 
-def _worker(request):
+def configure_cuda():
+    """Use this environment's compiler for SAM 3D and standalone gsplat workers."""
+    # Mirror setup_sam3d_gpu.sh for extensions that build on first use (gsplat).
+    # Do not inherit the GPU container's list of targets for a newer PyTorch.
+    os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
+    if arch := os.getenv("SAM3D_CUDA_ARCH_LIST"):
+        os.environ["TORCH_CUDA_ARCH_LIST"] = arch
+    cuda_include = Path(sys.prefix) / "targets/x86_64-linux/include"
+    if (cuda_include / "cuda_runtime.h").is_file():
+        os.environ["CUDA_INC_PATH"] = str(cuda_include)
     # notebook/inference.py sets CUDA_HOME from CONDA_PREFIX at import time.
     os.environ["CONDA_PREFIX"] = sys.prefix
+    if (Path(sys.prefix) / "bin/nvcc").is_file():
+        os.environ["CUDA_HOME"] = sys.prefix
+
+
+def load_model(config):
+    """Load once in a SAM 3D subprocess whose working directory is the checkout."""
+    configure_cuda()
     sys.path.insert(0, str(Path.cwd() / "notebook"))
     try:
         from inference import Inference
@@ -131,12 +147,15 @@ def _worker(request):
         raise SystemExit(f"Cannot load SAM 3D Objects with {sys.executable}: {exc}. "
                          "Use --sam3d-python or SAM3D_PYTHON for Meta's inference environment. "
                          "See docs/sam3d.md") from exc
+    return Inference(str(config), compile=False)
 
+
+def _worker(request):
     out = Path(request.pop("out"))
     with Image.open(request["image"]) as im:
         size = im.size
         image = np.array(im.convert("RGB"))
-    model = Inference(request["config"], compile=False)
+    model = load_model(request["config"])
     for name, job in request["objects"].items():
         print(f"Reconstructing {name} with SAM 3D Objects", flush=True)
         mask = _mask(job["mask"], size)

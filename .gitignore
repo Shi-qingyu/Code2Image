@@ -3,6 +3,8 @@
 .venv-sam3/
 .venv-sam3-gpu/
 .venv-sam3d/
+.venv-qwen-image/
+.venv-genesis/
 .venv-sglang/
 .venv-videophy/
 models/videocon_physics/

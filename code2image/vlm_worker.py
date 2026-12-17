@@ -8,31 +8,36 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-def complete(instructions, prompt, *, model, python, device, seed, timeout, image):
+def complete(instructions, prompt, *, model, python, device, seed, timeout, image=None,
+             max_new_tokens=1536, multimodal_template=False):
     from .runtime import worker_environment
 
     if not Path(model).is_dir():
-        raise FileNotFoundError(f"Missing local VLM directory: {model}. Set --planner-model")
+        option = "--vlm-model" if multimodal_template else "--planner-model"
+        raise FileNotFoundError(f"Missing local VLM directory: {model}. Set {option}")
     env = worker_environment(python, device)
     env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_PROGRESS_BARS="1")
     print(f"Local VLM: {model} ({'cuda' if device else 'cpu'})", flush=True)
     with TemporaryDirectory() as tmp:
         result = Path(tmp) / "result.json"
         request = dict(model=model, instructions=instructions, prompt=prompt,
-                       image=str(image), seed=seed, result=str(result))
+                       image=str(image) if image is not None else None, seed=seed, result=str(result),
+                       max_new_tokens=max_new_tokens, multimodal_template=multimodal_template)
         try:
             subprocess.run([python, str(Path(__file__).resolve())], env=env, check=True,
                            timeout=timeout, input=json.dumps(request), text=True)
         except subprocess.CalledProcessError as exc:
             raise RuntimeError(f"Transformers VLM worker failed (exit {exc.returncode})") from exc
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("VLM timed out. Increase --coding-timeout") from exc
+            option = "--vlm-timeout" if multimodal_template else "--coding-timeout"
+            raise RuntimeError(f"VLM timed out. Increase {option}") from exc
         reply = json.loads(result.read_text(encoding="utf-8"))
     return reply["text"], {"model": model, "seed": seed, "api": "transformers",
                            "usage": reply["usage"]}
 
 
-def _infer(model, instructions, prompt, image, seed, result):
+def _infer(model, instructions, prompt, image, seed, result, max_new_tokens=1536,
+           multimodal_template=False):
     import torch
     from PIL import Image
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -41,15 +46,27 @@ def _infer(model, instructions, prompt, image, seed, result):
     dtype = torch.float32 if device == "cpu" else "auto"
     torch.manual_seed(seed)
     processor = AutoProcessor.from_pretrained(model, local_files_only=True)
-    messages = [{"role": "system", "content": instructions},
-                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    with Image.open(image) as source:
-        inputs = processor(text=text, images=source.convert("RGB"), return_tensors="pt")
+    content = [{"type": "text", "text": prompt}]
+    rgb = None
+    if image is not None:
+        with Image.open(image) as source:
+            rgb = source.convert("RGB")
+        content.insert(0, {"type": "image", "image": rgb} if multimodal_template else {"type": "image"})
+    messages = [{"role": "system", "content": instructions}, {"role": "user", "content": content}]
+    if multimodal_template:
+        inputs = processor.apply_chat_template(
+            messages, tokenize=True, enable_thinking=False, add_generation_prompt=True,
+            return_dict=True, return_tensors="pt")
+    else:
+        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = processor(text=text, images=rgb, return_tensors="pt")
+    kwargs = {"device_map": "auto"} if device == "cuda" and multimodal_template else {}
     network = AutoModelForImageTextToText.from_pretrained(
-        model, dtype=dtype, local_files_only=True).to(device).eval()
+        model, dtype=dtype, local_files_only=True, **kwargs).eval()
+    if not kwargs:
+        network.to(device)
     with torch.inference_mode():
-        tokens = network.generate(**inputs.to(device), max_new_tokens=1536, do_sample=False)
+        tokens = network.generate(**inputs.to(device), max_new_tokens=max_new_tokens, do_sample=False)
     length = inputs["input_ids"].shape[1]
     answer = processor.batch_decode(tokens[:, length:], skip_special_tokens=True)[0]
     usage = {"input_tokens": length, "output_tokens": tokens.shape[1] - length}

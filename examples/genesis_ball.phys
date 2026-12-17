@@ -1,0 +1,5 @@
+# inputs/ball.jpg and examples/genesis_ball.json
+gravity([0, 0, -9.81])
+body("table", gs.materials.Rigid, fixed=True, friction=0.55)
+body("basketball", gs.materials.Rigid, mass=0.62, friction=0.55, restitution=0.78,
+     velocity=[0.23, 0, 0], angular_velocity=[0, 1.64, 0])
