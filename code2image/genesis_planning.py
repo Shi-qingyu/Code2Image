@@ -5,7 +5,7 @@ import re
 
 from . import genesis_program, planner, segmentation, vlm_worker
 from .genesis_program import number, vector
-from .pipeline import write_json
+from .runtime import write_json
 
 
 FIRST_FRAME_INSTRUCTIONS = """Write a standalone Qwen-Image-2.1 prompt depicting the
@@ -123,7 +123,9 @@ def _ask(args, stage, instructions, prompt, decode, *, image):
     options = dict(model=args.vlm_model, image=image, seed=args.seed, timeout=args.vlm_timeout)
     feedback = ""
     for attempt in range(args.repairs + 1):
-        if args.vlm_backend == "gpt":
+        if getattr(args, "local_complete", None):
+            text, info = args.local_complete(instructions, prompt + feedback, image=image)
+        elif args.vlm_backend == "gpt":
             text, info = args.gpt_client.complete(instructions, prompt + feedback, image=image)
         elif args.vlm_url:
             text, info = planner.complete(instructions, prompt + feedback,

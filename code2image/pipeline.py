@@ -15,15 +15,11 @@ from .geometry import backdrop, camera_matrices, spheres
 from .mesh import MeshRenderer
 from .physics import simulate
 from .ply import load_ply
+from .runtime import write_json
 from .splat import render_splats
 from .video import Comparison, video_writer
 
 MODES = ("gray", "sparse", "translation", "mesh", "hybrid")
-
-
-def write_json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8")
 
 
 def _save_state(out, scene, tr, view, K):

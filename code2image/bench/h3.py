@@ -18,7 +18,8 @@ IMAGE_PREFIX = (
 
 
 def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
-            reference: Path | None = None, *, image_reference: Path | None = None) -> dict:
+            reference: Path | None = None, *, image_reference: Path | None = None,
+            reference_prefix: str = REFERENCE_PREFIX) -> dict:
     """Build a request without requiring reference files to exist during a dry run."""
     if not 4 <= seconds <= 15 or steps < 1:
         raise ValueError("H3 requires 4–15 seconds and a positive step count")
@@ -29,7 +30,7 @@ def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
         conditions.append({"type": "image", "role": "reference",
                            "uri": image_reference.resolve().as_uri()})
     if reference is not None:
-        prefix += REFERENCE_PREFIX
+        prefix += reference_prefix
         conditions.append({"type": "video", "role": "reference",
                            "uri": reference.resolve().as_uri()})
     return {
@@ -44,9 +45,11 @@ def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
 
 def generate(base_url: str, model: str, caption: str, seed: int, seconds: int,
              steps: int, output: Path, *, reference: Path | None = None,
-             image_reference: Path | None = None, timeout: float = 3600) -> None:
+             image_reference: Path | None = None, reference_prefix: str = REFERENCE_PREFIX,
+             timeout: float = 3600) -> None:
     """Submit one job, wait for completion and fetch the MP4 on a shared filesystem."""
-    body = payload(model, caption, seed, seconds, steps, reference, image_reference=image_reference)
+    body = payload(model, caption, seed, seconds, steps, reference, image_reference=image_reference,
+                   reference_prefix=reference_prefix)
     for path in (image_reference, reference):
         if path is not None and not path.is_file():
             raise FileNotFoundError(path)

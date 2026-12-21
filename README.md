@@ -6,26 +6,28 @@
 
 **[VLM 编程控制 3D 高斯](#用-vlm-编程控制-3d-高斯)** 在 `full` 或 `baseline` 加 `--coding-agent vlm`，让 Qwen-VL 根据原图与绑定后的高斯编写仿真程序。也可以选择 [GPT 编程](#用-gpt-生成物理程序)。程序支持离线重放。
 
-**[MiniMax-H3 × VideoPhy-1 八卡对照实验](docs/videophy.md)** 用同一批提示词比较 H3 直出、Gaussian 草稿、H3 静态参考和 H3 动态草稿参考，输出物理常识分、语义一致性分及配对差值。入口为 `bash run_videophy_8gpu.sh`。
+**[Genesis × MiniMax-H3 三套八卡评测](docs/physics_bench.md)** 用 VideoPhy-1、PhyWorldBench 和 PhyGenBench 比较 H3 直出、提示词增强、静态参考与完整物理引导。入口为 `bash scripts/run_physics_bench_8gpu.sh`。
+
+**[PyBullet × VideoPhy-1 八卡对照实验](docs/videophy.md)** 保留原有的刚体草稿实验。入口为 `bash scripts/run_videophy_8gpu.sh`。
 
 ## 一张图和提示词生成视频
 
-[run_full_inference.sh](run_full_inference.sh) 默认启用 SAM 3D。Qwen3-VL 根据图文规划实例框、材质、碰撞体和初始运动，SAM 3 分割实例，SAM 3D Objects 重建外观高斯。配准后由 PyBullet 驱动刚体运动，渲染草稿。MiniMax-H3 Ref2VA 同时接收原图和运动草稿。当前物理求解支持刚体，暂未接入 MPM 形变。
+[scripts/run_full_inference.sh](scripts/run_full_inference.sh) 默认启用 SAM 3D。Qwen3-VL 根据图文规划实例框、材质、碰撞体和初始运动，SAM 3 分割实例，SAM 3D Objects 重建外观高斯。配准后由 PyBullet 驱动刚体运动，渲染草稿。MiniMax-H3 Ref2VA 同时接收原图和运动草稿。当前物理求解支持刚体，暂未接入 MPM 形变。
 
 本共享目录已有主程序、分割环境、模型权重和 SAM 3D 源码。首次在 GPU 节点补装缺失的环境时运行前两行。已有环境可直接设置 `SAM3D_PYTHON` 和 `SGLANG_BIN`，跳过安装。新机器请先按[模型说明](docs/sam3d.md)准备主程序、SAM 3 和 SAM 3D 权重。
 
 ```bash
 bash scripts/setup_sam3d_gpu.sh
 bash scripts/setup_sglang_gpu.sh
-bash run_full_inference.sh --check
+bash scripts/run_full_inference.sh --check
 
-bash run_full_inference.sh \
+bash scripts/run_full_inference.sh \
     --image inputs/ball.jpg \
     --prompt '篮球落在桌面上，反弹后向右滚动' \
     --out outputs/ball_full
 ```
 
-无参数运行 `bash run_full_inference.sh` 使用同一篮球图和提示词，输出到 `outputs/full_inference`。也可用 `.venv/bin/python -m code2image full` 传入相同参数。每次推理生成一个镜头，全部产物直接写入 `--out`。
+无参数运行 `bash scripts/run_full_inference.sh` 使用同一篮球图和提示词，输出到 `outputs/full_inference`。也可用 `.venv/bin/python -m code2image full` 传入相同参数。每次推理生成一个镜头，全部产物直接写入 `--out`。
 
 | 文件 | 作用 |
 | --- | --- |
@@ -39,11 +41,11 @@ bash run_full_inference.sh \
 
 ```bash
 # 用配套的场景跳过 VLM，只验证分割。改为 --draft-only 可跑到物理草稿
-bash run_full_inference.sh --image inputs/ball.jpg --scene examples/sam3d_ball.json \
+bash scripts/run_full_inference.sh --image inputs/ball.jpg --scene examples/sam3d_ball.json \
     --masks-only --out outputs/ball_masks
 
 # 有草稿后单独重跑 H3，自动读取草稿旁 manifest.json 中的提示词和种子
-bash run_full_inference.sh --image inputs/ball.jpg --draft outputs/ball_full/hybrid.mp4 \
+bash scripts/run_full_inference.sh --image inputs/ball.jpg --draft outputs/ball_full/hybrid.mp4 \
     --out outputs/ball_full
 ```
 
@@ -59,7 +61,7 @@ bash run_full_inference.sh --image inputs/ball.jpg --draft outputs/ball_full/hyb
 
 ```bash
 # GPU 节点上，从图文开始，运行 VLM、SAM、物理仿真和草稿渲染
-bash run_full_inference.sh --coding-agent vlm \
+bash scripts/run_full_inference.sh --coding-agent vlm \
     --image inputs/ball.jpg \
     --prompt '篮球从静止开始竖直下落，第二次触桌时才受到向右的冲量。' \
     --out outputs/vlm_ball --draft-only
@@ -72,7 +74,7 @@ bash run_full_inference.sh --coding-agent vlm \
 只有图片和提示词时，可以让 VLM 连续生成场景和程序。下面的命令用程序采样的高斯表示外观，规划结果写入 `outputs/vlm_from_image/planned.json`，程序和草稿写入 `outputs/vlm_from_image/prompt/`。
 
 ```bash
-OMP_NUM_THREADS=16 bash run_baseline_8gpu.sh --coding-agent vlm --devices '' \
+OMP_NUM_THREADS=16 bash scripts/run_baseline_8gpu.sh --coding-agent vlm --devices '' \
     --image inputs/ball.jpg \
     --prompt '篮球从静止开始竖直下落，初始线速度和角速度都为零。仅在篮球第二次触碰桌面时，给篮球一个沿世界坐标 +X 方向的 0.12 N·s 冲量，使它向右滚动。' \
     --samples 512 --draft-only --out outputs/vlm_from_image
@@ -82,7 +84,7 @@ OMP_NUM_THREADS=16 bash run_baseline_8gpu.sh --coding-agent vlm --devices '' \
 
 ```bash
 .venv/bin/python -m scripts.make_ball_cloud
-OMP_NUM_THREADS=16 bash run_full_inference.sh --coding-agent vlm --devices '' \
+OMP_NUM_THREADS=16 bash scripts/run_full_inference.sh --coding-agent vlm --devices '' \
     --image inputs/ball.jpg --scene examples/sam3d_ball.json \
     --sam3d-cloud basketball=outputs/synthetic_ball.npz \
     --prompt '篮球从静止开始竖直下落，初始线速度和角速度都为零。仅在篮球第二次触碰桌面时，给篮球一个沿世界坐标 +X 方向的 0.12 N·s 冲量，使它向右滚动。' \
@@ -120,8 +122,8 @@ world = motion.frame(30)  # 同一帧的全部物体，保留未打光的原始�
 read -rsp 'OpenAI API key> ' OPENAI_API_KEY && echo
 export OPENAI_API_KEY
 
-bash run_full_inference.sh --coding-agent gpt6.2-sol-medium --check
-bash run_full_inference.sh --coding-agent gpt6.2-sol-medium \
+bash scripts/run_full_inference.sh --coding-agent gpt6.2-sol-medium --check
+bash scripts/run_full_inference.sh --coding-agent gpt6.2-sol-medium \
     --image inputs/ball.jpg \
     --prompt '篮球竖直下落，第二次触桌时才受到一个向右的短促推力。' \
     --out outputs/ball_gpt
@@ -136,7 +138,7 @@ bash run_full_inference.sh --coding-agent gpt6.2-sol-medium \
 只想验证 GPT 写程序和 CPU 仿真时，可以用已知场景，跳过 SAM、Qwen 和 H3。下例通常只需一次 GPT 请求。
 
 ```bash
-bash run_baseline_8gpu.sh --coding-agent --scene examples/bounce.json \
+bash scripts/run_baseline_8gpu.sh --coding-agent --scene examples/bounce.json \
     --prompt '篮球竖直下落，第二次触桌时才受到一个向右的短促推力。' \
     --devices '' --draft-only --out outputs/code_test
 ```
@@ -174,9 +176,9 @@ on_contact("basketball", "table", 2, impulse("basketball", [0.12, 0, 0]))
 在单机 8 卡节点的仓库根目录执行。主程序使用 `requirements.txt` 中的依赖，优先使用本仓库的 `.venv/bin/python`，也可通过 `PYTHON` 指定解释器。另需带 MiniMax-H3 支持的 [SGLang Diffusion](https://github.com/sgl-project/sglang/blob/main/docs/cookbook/diffusion/MiniMax/MiniMax-H3.mdx)。如果 `sglang` 不在 PATH 里，把 `SGLANG_BIN` 设成该环境中 `sglang` 的绝对路径。
 
 ```bash
-bash run_baseline_8gpu.sh
+bash scripts/run_baseline_8gpu.sh
 # 等价入口
-bash run_baseline.sh --h3
+bash scripts/run_baseline.sh --h3
 ```
 
 任选一个入口。默认跑篮球落桌和匀速滚动，先在 CPU 上仿真和渲染两份无字草稿，再起一个 Ref2VA 服务依次生成两条成片。SGLang 负责启动分布式进程，无需再套 torchrun。独立推理不依赖 VideoPhy、评分器或 FL2VA。
@@ -195,14 +197,14 @@ bash run_baseline.sh --h3
 
 ```bash
 # 自然语言 → Qwen3-VL → 场景 → 物理草稿 → H3
-bash run_baseline_8gpu.sh --prompt '固定镜头，一颗红球从斜坡滚下，撞倒一排蓝色多米诺骨牌。' \
+bash scripts/run_baseline_8gpu.sh --prompt '固定镜头，一颗红球从斜坡滚下，撞倒一排蓝色多米诺骨牌。' \
     --out outputs/domino
 
 # 已有场景 JSON，可加 --asset ID=局部坐标系下的外观文件
-bash run_baseline_8gpu.sh --scene examples/bounce.json --out outputs/custom
+bash scripts/run_baseline_8gpu.sh --scene examples/bounce.json --out outputs/custom
 
 # 复用之前 CPU 脚本的 MP4，跳过场景规划、仿真和渲染
-bash run_baseline_8gpu.sh --draft outputs/bounce/hybrid.mp4 \
+bash scripts/run_baseline_8gpu.sh --draft outputs/bounce/hybrid.mp4 \
     --draft outputs/roll/hybrid.mp4 --out outputs/refined
 ```
 
@@ -216,6 +218,23 @@ bash run_baseline_8gpu.sh --draft outputs/bounce/hybrid.mp4 \
 
 本地 H3 使用 HTTP 端口 30010，另占用基准端口加 100 和 200，规划器默认端口 30020。若使用已有的 Ref2VA 服务，请传 `--ref2va-url http://127.0.0.1:30010`，不带 `/v1`。服务必须能读取参考文件的绝对路径。
 
+## 桌面小球反事实视频对
+
+`scripts/run_counterfactual_pairs_8gpu.sh` 用两条共享的 Genesis 源轨迹构造六组干预。已有 `outputs/counterfactual_pairs/runs` 时，可以直接检查视频或在 CPU 上重放，原批次保持不变。
+
+```bash
+.venv/bin/python -m code2image.bench.ball_pair_audit outputs/counterfactual_pairs
+bash scripts/run_counterfactual_pairs_8gpu.sh --skip-install \
+    --replay-motion outputs/counterfactual_pairs --out outputs/counterfactual_pairs_v2
+.venv/bin/python -m code2image.bench.ball_pair_audit outputs/counterfactual_pairs_v2 --active
+```
+
+重放针对 `genesis_ball_v2` 的镜头和原图取景。它读取每帧三维位姿，用球面和桌面投影重新渲染，不重新求解物理或生成控制图。每组两侧使用同一相机、背景与光照。另加 `--h3` 可在 GPU 节点生成 `h3_pairs`，原始输出留在 `runs`，发布时按仿真时间轴取前 96 帧。
+
+- `pairs/review.mp4` 和 `manifest.json` 包含完整的 4 秒视频对。
+- `pairs/active_review.mp4` 和 `active_manifest.json` 只保留通过筛查的配对。前两组在两侧最后一次触桌后保留约 0.25 秒，其余保留全长。取样时按 `video_frames` 读取，帧号从 1 开始。筛查全部未通过时清单为空，无动作版预览。
+- `audit.json` 记录逐帧检测和风险标记。检查基于红蓝色块，坐标统一到 1024×576。它检查触边、缺失、干预前漂移、可见变化和时间轴，不能代替物理正确性评估。
+
 ## 仅用 CPU 生成草稿
 
 在仓库根目录用 Python 3.11。已有 `.venv` 和依赖时，直接运行最后一行即可。
@@ -223,7 +242,7 @@ bash run_baseline_8gpu.sh --draft outputs/bounce/hybrid.mp4 \
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-bash run_baseline.sh
+bash scripts/run_baseline.sh
 ```
 
 | 先看哪个文件 | 可以检查什么 |

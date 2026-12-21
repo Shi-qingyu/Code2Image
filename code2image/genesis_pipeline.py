@@ -51,7 +51,13 @@ def add_options(parser):
     end.add_argument("--stop-after", choices=STAGES, default="video")
     end.add_argument("--draft-only", dest="stop_after", action="store_const", const="render",
                      help="save the reference and H3 request without starting H3")
+    add_model_options(parser)
+    add_h3_options(parser)
+    parser.set_defaults(tp=None)
 
+
+def add_model_options(parser, *, batch=False):
+    """Model choices shared with the multi-GPU benchmark runner."""
     image = parser.add_argument_group("Qwen-Image-2.1")
     image.add_argument("--qwen-model", default=os.getenv("QWEN_IMAGE_MODEL", QWEN))
     image.add_argument("--qwen-python", default=_python("QWEN_IMAGE", ".venv-qwen-image"))
@@ -69,18 +75,21 @@ def add_options(parser):
                      help="optional GPT reasoning effort, omitted by default")
     vlm.add_argument("--vlm-python", default=os.getenv("VLM_PYTHON"),
                      help="default is the Qwen image environment")
-    vlm.add_argument("--vlm-devices", help="comma-separated GPU IDs, default first two of --devices")
+    if not batch:
+        vlm.add_argument("--vlm-devices", help="comma-separated GPU IDs, default first two of --devices")
     vlm.add_argument("--vlm-url", help="API root ending in /v1. GPT uses OPENAI_BASE_URL by default. "
                      "For Qwen, providing this option selects a Chat Completions server")
     vlm.add_argument("--vlm-timeout", type=positive, default=1200)
     vlm.add_argument("--repairs", type=int, default=1, help="extra attempts on malformed VLM answers")
-    vlm.add_argument("--plan", type=Path, help="scene JSON in place of VLM scene understanding")
-    vlm.add_argument("--program", type=Path, help="restricted .phys source in place of VLM physics generation")
+    if not batch:
+        vlm.add_argument("--plan", type=Path, help="scene JSON in place of VLM scene understanding")
+        vlm.add_argument("--program", type=Path, help="restricted .phys source in place of VLM physics generation")
 
     sam = parser.add_argument_group("SAM 3 masks and SAM 3D Objects")
-    sam.add_argument("--mask", action="append", default=[], metavar="ID=PATH",
-                     help="override one instance mask, repeatable")
-    sam.add_argument("--background", type=Path, help="clean plate aligned to the original image")
+    if not batch:
+        sam.add_argument("--mask", action="append", default=[], metavar="ID=PATH",
+                         help="override one instance mask, repeatable")
+        sam.add_argument("--background", type=Path, help="clean plate aligned to the original image")
     sam.add_argument("--sam3-model", default=os.getenv("SAM3_MODEL", str(segmentation.DEFAULT_SAM3)))
     sam.add_argument("--sam3-python", default=os.getenv("SAM3_PYTHON"))
     sam.add_argument("--sam3d-python", default=_python("SAM3D", ".venv-sam3d"))
@@ -100,10 +109,9 @@ def add_options(parser):
     render.add_argument("--neighbors", type=positive, help="MPM skinning neighbors (default 8)")
     render.add_argument("--controls", action="store_true", help="export per-frame masks, depth and forward flow")
     render.add_argument("--save-gaussians", action="store_true", help="export world Gaussian sequence (large)")
-    render.add_argument("--camera", type=Path,
-                        help="fixed-view JSON with OpenCV view [4,4], K [3,3] and aligned background path")
-    add_h3_options(parser)
-    parser.set_defaults(tp=None)
+    if not batch:
+        render.add_argument("--camera", type=Path,
+                            help="fixed-view JSON with OpenCV view [4,4], K [3,3] and aligned background path")
 
 
 def _configure_vlm(args, stages):
@@ -149,8 +157,8 @@ def _image(args):
     prompt = prompt_path.read_text("utf-8").strip()
     if not prompt:
         raise ValueError(f"Empty first-frame prompt in {prompt_path}")
-    job = dict(model=args.qwen_model, width=2752, height=1536, steps=args.image_steps,
-               cpu_offload=args.cpu_offload, items=[dict(prompt=prompt, seed=args.seed, path=str(path))])
+    from .qwen21_worker import scene_job
+    job = scene_job(args, prompt, path)
     write_json(args.out / "image.request.json", job)
     run_worker(args.qwen_python, "qwen21_worker", job, args.devices[0])
 

@@ -13,7 +13,8 @@ bash scripts/setup_sglang_gpu.sh --check  Check an existing install on a GPU nod
 Set SGLANG_BIN to an existing executable or SGLANG_ENV to a venv directory.
 By default, check <project>/.venv-sglang, then PATH before creating the project venv.
 New installs use SGLANG_VERSION (default 1.0.0), Python 3.12 (SGLANG_BASE_PYTHON)
-and uv (UV_BIN) or pip. New venvs also get ffmpeg and ffprobe if missing.
+and uv (UV_BIN) or pip. Install missing ffmpeg and ffprobe in the managed venv.
+SGLANG_MIN_GPUS sets the minimum number of visible CUDA devices (default 1).
 HELP
     exit 0
 fi
@@ -29,6 +30,7 @@ fi
 [[ "$binary" == /* ]] || binary="$PWD/$binary"
 export PATH="$(dirname "$binary"):$PATH"
 
+packages=()
 if [[ ! -x "$binary" ]]; then
     if [[ "${1:-}" == --check || -n "${SGLANG_BIN:-}" ]]; then
         echo "Missing SGLang executable: $binary" >&2
@@ -38,24 +40,30 @@ if [[ ! -x "$binary" ]]; then
         echo "Choose a new SGLANG_ENV. $prefix exists and is not a Python venv." >&2
         exit 1
     fi
+    # Let the release pin its matching CUDA PyTorch and sgl_kernel wheels.
+    packages+=("sglang[diffusion]==${SGLANG_VERSION:-1.0.0}")
+fi
+install_media=false
+if [[ "${1:-}" != --check && -z "${SGLANG_BIN:-}" && "$binary" == "$prefix/bin/sglang" ]] &&
+   { ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; }; then
+    packages+=(ffmpeg-binaries-compat==1.1.0)
+    install_media=true
+fi
+if (( ${#packages[@]} )); then
     portable=("$root"/.python-runtime/cpython-3.12.*/bin/python3.12)
     base=python3.12
     [[ ! -x "${portable[0]}" ]] || base="${portable[0]}"
     base="${SGLANG_BASE_PYTHON:-$base}"
-    # Let the release pin its matching CUDA PyTorch and sgl_kernel wheels.
-    packages=("sglang[diffusion]==${SGLANG_VERSION:-1.0.0}")
-    if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
-        packages+=(ffmpeg-binaries-compat==1.1.0)
-    fi
     uv_bin="${UV_BIN:-uv}"
     if command -v "$uv_bin" >/dev/null; then
         [[ -e "$prefix" ]] || "$uv_bin" venv --python "$base" "$prefix"
         "$uv_bin" pip install --python "$prefix/bin/python" --prerelease=allow "${packages[@]}"
     else
         [[ -e "$prefix" ]] || "$base" -m venv "$prefix"
+        [[ -x "$prefix/bin/pip" ]] || "$prefix/bin/python" -m ensurepip
         "$prefix/bin/python" -m pip install --pre "${packages[@]}"
     fi
-    if (( ${#packages[@]} > 1 )); then
+    if [[ "$install_media" == true ]]; then
         # H3 invokes these by name. Expose the wheel's tools only in this venv.
         "$prefix/bin/python" - <<'PY'
 from pathlib import Path
@@ -80,10 +88,15 @@ for tool in ffmpeg ffprobe; do
     "$tool" -version >/dev/null
 done
 "$python" - <<'PY'
+import os
 import torch
 
 if not torch.cuda.is_available():
     raise SystemExit("SGLang needs a visible GPU. Check CUDA_VISIBLE_DEVICES and the NVIDIA driver.")
+required = int(os.environ.get("SGLANG_MIN_GPUS", "1"))
+if torch.cuda.device_count() < required:
+    raise SystemExit(f"Expected at least {required} GPUs, CUDA sees {torch.cuda.device_count()}. "
+                     "Check CUDA_VISIBLE_DEVICES and the NVIDIA driver.")
 
 import sgl_kernel
 import sglang.srt.models.qwen3_vl

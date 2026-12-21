@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if [[ "${1:-}" == "--h3" ]]; then
     shift
-    exec bash ./run_baseline_8gpu.sh "$@"
+    exec bash ./scripts/run_baseline_8gpu.sh "$@"
 fi
 
 source ./scripts/runtime.sh

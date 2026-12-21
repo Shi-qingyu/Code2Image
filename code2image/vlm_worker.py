@@ -36,16 +36,29 @@ def complete(instructions, prompt, *, model, python, device, seed, timeout, imag
                            "usage": reply["usage"]}
 
 
-def _infer(model, instructions, prompt, image, seed, result, max_new_tokens=1536,
-           multimodal_template=False):
+def load_local(model, multimodal_template=True):
+    """Load one processor and model for all jobs assigned to this GPU group."""
     import torch
-    from PIL import Image
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
     device = "cuda" if os.environ.get("CUDA_VISIBLE_DEVICES") else "cpu"
     dtype = torch.float32 if device == "cpu" else "auto"
-    torch.manual_seed(seed)
     processor = AutoProcessor.from_pretrained(model, local_files_only=True)
+    kwargs = {"device_map": "auto"} if device == "cuda" and multimodal_template else {}
+    network = AutoModelForImageTextToText.from_pretrained(
+        model, dtype=dtype, local_files_only=True, **kwargs).eval()
+    if not kwargs:
+        network.to(device)
+    return processor, network, device
+
+
+def predict(loaded, instructions, prompt, image, seed, max_new_tokens=4096,
+            multimodal_template=True):
+    import torch
+    from PIL import Image
+
+    processor, network, device = loaded
+    torch.manual_seed(seed)
     content = [{"type": "text", "text": prompt}]
     rgb = None
     if image is not None:
@@ -60,16 +73,18 @@ def _infer(model, instructions, prompt, image, seed, result, max_new_tokens=1536
     else:
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor(text=text, images=rgb, return_tensors="pt")
-    kwargs = {"device_map": "auto"} if device == "cuda" and multimodal_template else {}
-    network = AutoModelForImageTextToText.from_pretrained(
-        model, dtype=dtype, local_files_only=True, **kwargs).eval()
-    if not kwargs:
-        network.to(device)
     with torch.inference_mode():
         tokens = network.generate(**inputs.to(device), max_new_tokens=max_new_tokens, do_sample=False)
     length = inputs["input_ids"].shape[1]
     answer = processor.batch_decode(tokens[:, length:], skip_special_tokens=True)[0]
     usage = {"input_tokens": length, "output_tokens": tokens.shape[1] - length}
+    return answer, usage
+
+
+def _infer(model, instructions, prompt, image, seed, result, max_new_tokens=1536,
+           multimodal_template=False):
+    loaded = load_local(model, multimodal_template)
+    answer, usage = predict(loaded, instructions, prompt, image, seed, max_new_tokens, multimodal_template)
     Path(result).write_text(json.dumps(dict(text=answer, usage=usage)), encoding="utf-8")
 
 

@@ -1,9 +1,9 @@
 # 从一张图生成刚体运动草稿
 
-推荐使用[单图完整推理入口](../README.md#一张图和提示词生成视频) `bash run_full_inference.sh`，默认开启单图重建，直接将文件写入 `--out`。本页也展示兼容的批量入口 `bash run_baseline_8gpu.sh --sam3d`，它会为场景创建子目录。两个入口都支持 `--draft-only`，去掉这个开关后会继续启动 MiniMax-H3 Ref2VA。
+推荐使用[单图完整推理入口](../README.md#一张图和提示词生成视频) `bash scripts/run_full_inference.sh`，默认开启单图重建，直接将文件写入 `--out`。本页也展示兼容的批量入口 `bash scripts/run_baseline_8gpu.sh --sam3d`，它会为场景创建子目录。两个入口都支持 `--draft-only`，去掉这个开关后会继续启动 MiniMax-H3 Ref2VA。
 
 ```bash
-bash run_baseline_8gpu.sh --sam3d \
+bash scripts/run_baseline_8gpu.sh --sam3d \
     --image inputs/ball.jpg --prompt '固定机位，篮球从空中落到木桌上，反弹后向右滚动。' \
     --out outputs/ball --draft-only
 ```
@@ -13,7 +13,7 @@ VLM 使用前 `--planner-tp` 张卡，默认 8B 用一张，30B 在有多张卡�
 [篮球示例图](../inputs/ball.jpg) 取自本项目刚体草稿的第一帧。配套的[场景文件](../examples/sam3d_ball.json)已经给出球的检测框和物理参数。以下命令只验证主程序和分割环境，不需要启动 SGLang 或加载 SAM 3D。
 
 ```bash
-bash run_baseline_8gpu.sh --sam3d --image inputs/ball.jpg \
+bash scripts/run_baseline_8gpu.sh --sam3d --image inputs/ball.jpg \
     --scene examples/sam3d_ball.json --masks-only --out outputs/ball
 ```
 
@@ -23,7 +23,7 @@ bash run_baseline_8gpu.sh --sam3d --image inputs/ball.jpg \
 
 沿用[主程序环境](../README.md)和 SGLang 的配置。分割和重建使用独立的 Python 解释器，避免不同版本的 torch 相互影响。已有源码和权重时，按 [GPU 节点安装说明](sam3d_gpu_setup.md)准备重建环境。需要本地部署规划器或 H3 时，可用 `bash scripts/setup_sglang_gpu.sh` 准备服务环境。
 
-本工作区的主程序 `.venv` 使用共享盘 `.python-runtime/` 下的 Python 3.11，分割环境 `.venv-sam3` 和 `.venv-sam3-gpu` 使用 Python 3.12。启动脚本优先采用显式设置的 `PYTHON`。如果提示缺少 Pillow，先确认 `PYTHON` 没有指向其他环境。可用 `PYTHON="$PWD/.venv/bin/python" bash run_baseline_8gpu.sh --help` 检查主程序。需要单独指定 SGLang 时请设置 `SGLANG_BIN`，无需更换主程序解释器。
+本工作区的主程序 `.venv` 使用共享盘 `.python-runtime/` 下的 Python 3.11，分割环境 `.venv-sam3` 和 `.venv-sam3-gpu` 使用 Python 3.12。启动脚本优先采用显式设置的 `PYTHON`。如果提示缺少 Pillow，先确认 `PYTHON` 没有指向其他环境。可用 `PYTHON="$PWD/.venv/bin/python" bash scripts/run_baseline_8gpu.sh --help` 检查主程序。需要单独指定 SGLang 时请设置 `SGLANG_BIN`，无需更换主程序解释器。
 
 | 阶段 | 命令行或环境变量 | 默认值 |
 | --- | --- | --- |
@@ -89,14 +89,14 @@ git -C "$ckpts/dinov2" checkout 7764ea0f912e53c92e82eb78a2a1631e92725fc8
 
 ```bash
 sample=third_party/sam-3d-objects/notebook/images/edited_id15_shutterstock_1105318669_processed
-bash run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
+bash scripts/run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
     --scene examples/sam3d_speaker.json --masks-only --out outputs/segmentation
 ```
 
 以下命令使用官方提供的掩码，跳过 VLM、SAM 3 和 H3，单独验证重建与刚体仿真。也可以把掩码路径替换为上一步得到的 `outputs/segmentation/sam3d_speaker/masks/mask_000.png`。
 
 ```bash
-bash run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
+bash scripts/run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
     --scene examples/sam3d_speaker.json --mask "speaker=$sample/0.png" \
     --out outputs/speaker --draft-only
 ```
@@ -114,17 +114,17 @@ bash run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
 
 ```bash
 shot=outputs/speaker/sam3d_speaker
-bash run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
+bash scripts/run_baseline_8gpu.sh --sam3d --image "$sample/image.png" \
     --scene examples/sam3d_speaker.json --sam3d-cloud "speaker=$shot/raw/object_000.npz" \
     --out outputs/speaker_replay --draft-only
 
-bash run_baseline_8gpu.sh --image "$sample/image.png" --draft "$shot/hybrid.mp4" \
+bash scripts/run_baseline_8gpu.sh --image "$sample/image.png" --draft "$shot/hybrid.mp4" \
     --out outputs/speaker_final
 ```
 
 ## 如何检查结果
 
-`run_full_inference.sh` 将下列产物和 `inference.json` 直接写入 `<out>/`。用批量入口 `run_baseline_8gpu.sh` 时，场景目录是 `<out>/prompt/` 或 `<out>/<场景文件名去掉扩展名>/`，规划原文和用量保存在上一级。
+`scripts/run_full_inference.sh` 将下列产物和 `inference.json` 直接写入 `<out>/`。用批量入口 `scripts/run_baseline_8gpu.sh` 时，场景目录是 `<out>/prompt/` 或 `<out>/<场景文件名去掉扩展名>/`，规划原文和用量保存在上一级。
 
 | 文件 | 检查内容 |
 | --- | --- |

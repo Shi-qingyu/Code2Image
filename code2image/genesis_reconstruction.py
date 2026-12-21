@@ -259,7 +259,7 @@ def _export(obs, meters, base):
     return dict(**paths, reconstruction=stats)
 
 
-def reconstruct(job):
+def reconstruct(job, model=None):
     out = Path(job["out"]).resolve()
     assets = out / "assets"
     assets.mkdir(parents=True, exist_ok=True)
@@ -275,7 +275,8 @@ def reconstruct(job):
     rotation, K = _camera(plan, *target_size)
     foreground = np.zeros(image.shape[:2], dtype=bool)
     background = out / "background.png"
-    model = load_model(job["config"])
+    if model is None:
+        model = load_model(job["config"])
     # The notebook API normally recomputes MoGe on each call and returns a
     # downsampled point map. Share the original PyTorch3D camera-space HWC map.
     pipeline = model._pipeline

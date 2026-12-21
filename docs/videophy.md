@@ -8,21 +8,21 @@
 
 ```bash
 # 只生成，不加载评分器。默认 8 条提示，每条 3 个 H3 视频和 1 个原始草稿
-bash run_videophy_8gpu.sh infer
+bash scripts/run_videophy_8gpu.sh infer
 
 # 安装好下文的 VideoCon-Physics 后，直接给已有视频评分
-bash run_videophy_8gpu.sh score
+bash scripts/run_videophy_8gpu.sh score
 
 # 从准备草稿到输出评分，全流程
-bash run_videophy_8gpu.sh all
+bash scripts/run_videophy_8gpu.sh all
 ```
 
 首次调试可用单条提示和独立目录。默认 50 步，5 秒，24 fps，16:9，短边 768。H3 的 5 秒档使用 124 帧，草稿也按 124 帧生成。
 
 ```bash
-bash run_videophy_8gpu.sh plan --limit 1 --out outputs/vp_debug
-bash run_videophy_8gpu.sh infer --limit 1 --out outputs/vp_debug
-bash run_videophy_8gpu.sh score --out outputs/vp_debug
+bash scripts/run_videophy_8gpu.sh plan --limit 1 --out outputs/vp_debug
+bash scripts/run_videophy_8gpu.sh infer --limit 1 --out outputs/vp_debug
+bash scripts/run_videophy_8gpu.sh score --out outputs/vp_debug
 ```
 
 - `plan` 打印服务启动命令、任务与请求 JSON。缺少缓存时会下载官方测试 CSV。
@@ -71,7 +71,7 @@ python3.10 -m venv .venv-videophy
 export VIDEOPHY_REPO="$PWD/third_party/videophy"
 export VIDEOPHY_CKPT="$PWD/models/videocon_physics"
 export VIDEOPHY_PYTHON="$PWD/.venv-videophy/bin/python"
-bash run_videophy_8gpu.sh score
+bash scripts/run_videophy_8gpu.sh score
 ```
 
 评分器输出连续值。按照[作者的计分说明](https://github.com/Hritikbansal/videophy/issues/5)，不做二值化。先在同一提示内平均多个 seed，再跨提示等权平均，将均值乘 100。PC 衡量物理常识，SA 衡量语义一致性，Avg 为两者均值。分数属于模型自动评估，不能解读为真实物理定律的通过率。
@@ -82,13 +82,13 @@ bash run_videophy_8gpu.sh score
 
 ```bash
 # 多个 H3 随机种子，共用同一份物理草稿
-bash run_videophy_8gpu.sh all --seeds 42 43 44 --out outputs/vp_three_seeds
+bash scripts/run_videophy_8gpu.sh all --seeds 42 43 44 --out outputs/vp_three_seeds
 
 # 已有场景文件，命名如 vp011.json，编号沿用完整去重列表
-bash run_videophy_8gpu.sh all --subset solid --scene-dir data/scenes --out outputs/vp_solid
+bash scripts/run_videophy_8gpu.sh all --subset solid --scene-dir data/scenes --out outputs/vp_solid
 
 # 也可以在 CPU 准备阶段请求一个单独部署的场景规划服务
-bash run_videophy_8gpu.sh all --subset solid --planner-model YOUR_VLM \
+bash scripts/run_videophy_8gpu.sh all --subset solid --planner-model YOUR_VLM \
   --planner-url http://127.0.0.1:8000/v1 --out outputs/vp_planned
 ```
 

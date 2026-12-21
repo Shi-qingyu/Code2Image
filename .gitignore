@@ -31,3 +31,6 @@ dist/
 !/tests/test_vlm_control.py
 !/tests/test_torque.py
 !/tests/test_vlm_backend.py
+!/tests/test_phyworldbench.py
+!/tests/test_ball_pair_audit.py
+!/tests/test_counterfactual.py

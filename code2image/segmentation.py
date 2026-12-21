@@ -51,7 +51,7 @@ def _binary_mask(path, size, name):
 
 def prepare_masks(image: Path, boxes: dict, out: Path, *, masks: dict | None = None,
                   model=DEFAULT_SAM3, python=sys.executable, device="auto",
-                  cuda_visible_devices: str | None = None) -> dict[str, Path]:
+                  cuda_visible_devices: str | None = None, loaded=None) -> dict[str, Path]:
     """Provide one binary PNG for each requested ID. Manual masks override boxes.
 
     An ID with a supplied mask may have a null box. Only missing masks require
@@ -83,14 +83,17 @@ def prepare_masks(image: Path, boxes: dict, out: Path, *, masks: dict | None = N
             pending[name] = (box, str(stage / target.name))
         if pending:
             job = dict(image=str(image), items=list(pending.values()), model=str(model), device=device)
-            # This module also runs as a standalone worker in the SAM 3 environment.
-            from .runtime import worker_environment
-            env = worker_environment(python, cuda_visible_devices)
-            try:
-                subprocess.run([str(python), str(Path(__file__).resolve())], env=env,
-                               input=json.dumps(job), text=True, check=True)
-            except subprocess.CalledProcessError as exc:
-                raise RuntimeError(f"SAM 3 segmentation failed with exit code {exc.returncode}") from exc
+            if loaded is not None:
+                _segment(**job, loaded=loaded)
+            else:
+                # This module also runs as a standalone worker in the SAM 3 environment.
+                from .runtime import worker_environment
+                env = worker_environment(python, cuda_visible_devices)
+                try:
+                    subprocess.run([str(python), str(Path(__file__).resolve())], env=env,
+                                   input=json.dumps(job), text=True, check=True)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(f"SAM 3 segmentation failed with exit code {exc.returncode}") from exc
             for name, (_, path) in pending.items():
                 _binary_mask(path, size, name).save(path)
         for target in targets.values():
@@ -98,7 +101,7 @@ def prepare_masks(image: Path, boxes: dict, out: Path, *, masks: dict | None = N
     return targets
 
 
-def _segment(image, items, model, device):
+def load_tracker(model, device):
     """Use the instance tracker so similar objects get separate masks in box order."""
     import torch
     from transformers import Sam3TrackerModel, Sam3TrackerProcessor
@@ -113,6 +116,13 @@ def _segment(image, items, model, device):
           flush=True)
     processor = Sam3TrackerProcessor.from_pretrained(model)
     tracker = Sam3TrackerModel.from_pretrained(model).to(device).eval()
+    return processor, tracker, device
+
+
+def _segment(image, items, model, device, loaded=None):
+    import torch
+
+    processor, tracker, device = loaded or load_tracker(model, device)
     boxes, paths = zip(*items)
     with Image.open(image) as source, torch.inference_mode():
         inputs = processor(images=source.convert("RGB"), input_boxes=[list(boxes)],

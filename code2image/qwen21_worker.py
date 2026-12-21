@@ -5,20 +5,32 @@ import os
 import sys
 
 
-def generate(job):
+def scene_job(args, prompt, path):
+    return dict(model=args.qwen_model, width=2752, height=1536, steps=args.image_steps,
+                cpu_offload=args.cpu_offload, items=[dict(prompt=prompt, seed=args.seed, path=str(path))])
+
+
+def load_pipeline(model, cpu_offload):
     os.environ["HF_HUB_OFFLINE"] = "1"
     import torch
     from diffusers import QwenImage21Pipeline
 
-    print(f"Loading Qwen-Image-2.1 from {job['model']}", flush=True)
+    print(f"Loading Qwen-Image-2.1 from {model}", flush=True)
     pipe = QwenImage21Pipeline.from_pretrained(
-        job["model"], torch_dtype=torch.bfloat16, local_files_only=True
+        model, torch_dtype=torch.bfloat16, local_files_only=True
     )
-    if job["cpu_offload"]:
+    if cpu_offload:
         pipe.enable_model_cpu_offload()
     else:
         pipe.to("cuda")
+    return pipe
 
+
+def generate(job, pipe=None):
+    import torch
+
+    if pipe is None:
+        pipe = load_pipeline(job["model"], job["cpu_offload"])
     items = job["items"]
     with torch.inference_mode():
         for i, item in enumerate(items, 1):

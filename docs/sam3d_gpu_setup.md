@@ -21,6 +21,6 @@ bash scripts/setup_sam3d_gpu.sh --check
 `--check` 会检查推理依赖、配置中引用的本地文件，并在 GPU 上实际调用 PyTorch3D 的近邻查询。它不会加载模型权重。主程序和 SAM 3 分割环境准备好后，用配套场景测试重建和草稿生成。
 
 ```bash
-bash run_baseline_8gpu.sh --sam3d --image inputs/ball.jpg \
+bash scripts/run_baseline_8gpu.sh --sam3d --image inputs/ball.jpg \
     --scene examples/sam3d_ball.json --draft-only --out outputs/sam3d_smoke
 ```

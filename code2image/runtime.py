@@ -7,6 +7,11 @@ import shutil
 import subprocess
 
 
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8")
+
+
 def worker_environment(executable, devices):
     env = os.environ.copy()
     # The local model servers and SAM workers never need the remote coding key.

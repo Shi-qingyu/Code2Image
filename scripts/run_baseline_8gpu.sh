@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Single-node launcher. SGLang starts the distributed workers itself.
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 source ./scripts/runtime.sh
 

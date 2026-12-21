@@ -1,9 +1,9 @@
 """Batch Qwen-Image-2.1 text-to-image, object reconstruction and viewpoint comparison.
 
-    bash run_qwen_sam3d.sh --setup --device 0   # first run on a GPU node
-    bash run_qwen_sam3d.sh --device 0
-    bash run_qwen_sam3d.sh --prompt 'a brass alarm clock' --prompt 'a denim backpack'
-    bash run_qwen_sam3d.sh --reuse-images --azimuths 0 30 60 90 180 --elevation 15
+    bash scripts/run_qwen_sam3d.sh --setup --device 0   # first run on a GPU node
+    bash scripts/run_qwen_sam3d.sh --device 0
+    bash scripts/run_qwen_sam3d.sh --prompt 'a brass alarm clock' --prompt 'a denim backpack'
+    bash scripts/run_qwen_sam3d.sh --reuse-images --azimuths 0 30 60 90 180 --elevation 15
 
 Set SAM3D_PYTHON and QWEN_IMAGE_PYTHON to reuse existing interpreters.
 Only the opaque-image fallback needs the project's SAM 3 segmentation environment.
@@ -83,7 +83,7 @@ def _interpreter(label, override, prefix, modules, setup, args):
         raise SystemExit(
             f"{label}: no compatible environment found (expected {target}).\n"
             f"Set {variable} to the model's Python, or run on the GPU node:\n"
-            f"  bash run_qwen_sam3d.sh --setup --device {args.device}"
+            f"  bash scripts/run_qwen_sam3d.sh --setup --device {args.device}"
         )
 
     print(f"Preparing {label} in {prefix}", flush=True)
