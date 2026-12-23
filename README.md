@@ -8,6 +8,12 @@
 
 **[Genesis × MiniMax-H3 三套八卡评测](docs/physics_bench.md)** 用 VideoPhy-1、PhyWorldBench 和 PhyGenBench 比较 H3 直出、提示词增强、静态参考与完整物理引导。入口为 `bash scripts/run_physics_bench_8gpu.sh`。
 
+**[Draft Renderability 配对实验](docs/draft_pilot.md)** 固定 Genesis 轨迹与相机，比较 OpenCV、Three.js、Blender 三种渲染模式与深度图。用 `.venv/bin/python -m code2image.bench.draft_pilot prepare` 验证轻量草稿，或加 `--suite complex --out outputs/draft_pilot_complex` 准备多米诺骨牌、遮挡碰撞和积木塔倒塌。准备好复杂场景后用 `bash scripts/run_draft_complex_8gpu.sh` 在 GPU 节点调用 H3。
+
+**[PhyCoVE 双视频编辑](docs/phycove_render.md)** 从编辑后的刚体位姿重渲染草稿，用 Qwen3.8-27B 增强提示词，再把源视频和运动草稿一起交给 MiniMax-H3 Ref2VA。用 `.venv/bin/python -m code2image.bench.phycove_render prepare` 查看六个样例，在 GPU 节点用 `bash scripts/run_phycove_render_8gpu.sh` 生成。
+
+**[CodingDINO 视频重建](docs/codingdino.md)** 用 `bash scripts/run_codingdino_8gpu.sh --limit 8` 从 PhyCoVE 取 4 段仿真和 4 段实拍源视频，生成可编辑的 Three.js 代码、逐帧渲染视频和离线对比页。去掉 `--limit 8` 处理全部 PhyCoVE 源视频。
+
 **[PyBullet × VideoPhy-1 八卡对照实验](docs/videophy.md)** 保留原有的刚体草稿实验。入口为 `bash scripts/run_videophy_8gpu.sh`。
 
 ## 一张图和提示词生成视频

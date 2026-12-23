@@ -5,6 +5,19 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+
+_loopback_opener = build_opener(ProxyHandler({}))
+
+
+def open_service_url(request, *, timeout):
+    """Keep local model traffic on this host even when the shell sets HTTP_PROXY."""
+    url = request.full_url if isinstance(request, Request) else request
+    if urlsplit(url).hostname in {"127.0.0.1", "localhost", "::1"}:
+        return _loopback_opener.open(request, timeout=timeout)
+    return urlopen(request, timeout=timeout)
 
 
 def write_json(path, data):
@@ -17,6 +30,7 @@ def worker_environment(executable, devices):
     # The local model servers and SAM workers never need the remote coding key.
     env.pop("OPENAI_API_KEY", None)
     env.pop("CODE2IMAGE_API_KEY", None)
+    env.pop("CODEX_API", None)
     if devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = devices
     # Containers may put a different PyTorch ahead of a wheel's RUNPATH.

@@ -6,6 +6,8 @@
 .venv-qwen-image/
 .venv-genesis/
 .venv-sglang/
+.venv-codingdino/
+.codingdino-web/
 .venv-videophy/
 models/videocon_physics/
 third_party/videophy/
@@ -13,6 +15,7 @@ third_party/sam-3d-objects/
 __pycache__/
 .pytest_cache/
 *.egg-info/
+data/
 outputs/
 build/
 dist/
@@ -34,3 +37,5 @@ dist/
 !/tests/test_phyworldbench.py
 !/tests/test_ball_pair_audit.py
 !/tests/test_counterfactual.py
+!/tests/test_draft_*.py
+!/tests/test_phycove_*.py

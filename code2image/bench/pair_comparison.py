@@ -21,7 +21,7 @@ def _font(size):
         return ImageFont.load_default(size=size)
 
 
-def _header(title, path):
+def _header(title, path, labels=("SOURCE", "EDIT")):
     # Render once so FFmpeg needs neither drawtext nor a font configuration.
     image = Image.new("RGB", (_WIDTH, 100), "#" + _BACKGROUND)
     draw = ImageDraw.Draw(image)
@@ -32,20 +32,20 @@ def _header(title, path):
         font = _font(max(1, int(34 * (_WIDTH - 80) / width)))
     draw.text((_WIDTH // 2, 31), title, font=font, fill="#F8FAFC", anchor="mm")
     label_font = _font(23)
-    for x, label, color in ((0, "SOURCE", "#BFD4F8"), (_PANEL + _GAP, "EDIT", "#66E2C4")):
+    for x, label, color in ((0, labels[0], "#BFD4F8"), (_PANEL + _GAP, labels[1], "#66E2C4")):
         draw.text((x + _PANEL // 2, 73), label, font=label_font, fill=color, anchor="mm")
         draw.rectangle((x, 96, x + _PANEL - 1, 99), fill=color)
     image.save(path)
 
 
 def make_comparison(source: Path, target: Path, output: Path, *,
-                    title: str, fps: int, frames: int) -> None:
+                    title: str, fps: int, frames: int, labels=("SOURCE", "EDIT")) -> None:
     """Align both clips at time zero and show up to frames on their common timeline."""
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
         header = Path(tmp) / "header.png"
         video = Path(tmp) / "comparison.mp4"
-        _header(title, header)
+        _header(title, header, labels)
         # Fit each full display rectangle, including any non-square pixel aspect.
         panel = (
             f"setpts=PTS-STARTPTS,fps={fps},"

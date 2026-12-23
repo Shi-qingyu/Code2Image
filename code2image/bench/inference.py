@@ -11,10 +11,10 @@ import signal
 import socket
 import subprocess
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
 
 from . import h3
-from ..runtime import worker_environment
+from ..runtime import open_service_url, worker_environment
 
 
 def positive(text):
@@ -88,19 +88,34 @@ def local_service(args, name, command, devices, port):
         proc = subprocess.Popen(command, env=env, stdout=handle, stderr=subprocess.STDOUT,
                                 start_new_session=True)
     try:
-        deadline = time.monotonic() + args.startup_timeout
+        start = time.monotonic()
+        deadline = start + args.startup_timeout
+        next_notice = start + 60
+        last_error = "no response"
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"{name} exited with {proc.returncode}. See {log}")
             try:
-                with urlopen(url + "/health", timeout=5) as response:
+                with open_service_url(url + "/health", timeout=5) as response:
                     if response.status == 200:
+                        print(f"{name} ready after {time.monotonic() - start:.0f}s at {url}", flush=True)
                         break
-            except (OSError, HTTPException):
-                pass
-            time.sleep(3)
+                    last_error = f"HTTP {response.status}"
+            except HTTPError as exc:
+                # SGLang returns 503 during warmup. Liveness alone is insufficient.
+                with exc:
+                    last_error = f"HTTP {exc.code} {exc.reason}"
+            except (OSError, HTTPException) as exc:
+                last_error = str(exc)
+            now = time.monotonic()
+            if now >= next_notice:
+                print(f"Waiting for {name} ({now - start:.0f}s), GET {url}/health: {last_error}",
+                      flush=True)
+                next_notice = now + 60
+            time.sleep(max(0, min(3, deadline - now)))
         else:
-            raise TimeoutError(f"{name} startup timed out. See {log}")
+            raise TimeoutError(f"{name} startup timed out after {args.startup_timeout}s. "
+                               f"Last GET {url}/health: {last_error}. See {log}")
         yield url
     finally:
         # Signal only the group we created, never an external server.

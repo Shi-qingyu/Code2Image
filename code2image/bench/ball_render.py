@@ -83,6 +83,7 @@ def _surface(normal, ray, rotation, color, height):
 class Tabletop:
     def __init__(self, scene, background):
         self.background = background
+        self.colors = _RGB
         self.eye = np.array(scene["camera_position"])
         self.view, self.K = np.array(scene["view"]), np.array(scene["K"])
         self.radius = {o["id"]: o["size"][0] / 2 for o in scene["objects"] if o["id"] in _RGB}
@@ -105,6 +106,10 @@ class Tabletop:
     def _rays(self, x, y):
         pixels = np.stack((x, y, np.ones_like(x)), axis=-1)
         return (pixels @ np.linalg.inv(self.K).T @ self.view[:3, :3]).astype(np.float32)
+
+    def _shade(self, name, center, rotation, normal, ray):
+        height = (center[2] - self.floor) / self.radius[name]
+        return _surface(normal, ray, rotation, self.colors[name], height)
 
     def _sphere(self, frame, depth, name, center, rotation):
         # Solve the quadratic for the nearest ray/sphere intersection. Use
@@ -130,7 +135,7 @@ class Tabletop:
         t = t[hit] - np.sqrt(np.maximum(0, r*r - dist[hit]**2))
         x, y, ray, a = x[hit], y[hit], ray[hit], alpha[hit, None]
         normal = (ray * t[:, None] - c) / r
-        rgb = _surface(normal, ray, rotation, _RGB[name], (center[2] - self.floor) / r)
+        rgb = self._shade(name, center, rotation, normal, ray)
         visible = t < depth[y, x]
         frame[y, x] = np.where(visible[:, None], rgb.clip(0, 255) * a + frame[y, x] * (1 - a),
                                frame[y, x])

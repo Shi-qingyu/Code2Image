@@ -24,10 +24,10 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _api_key():
-    key = os.environ.get("OPENAI_API_KEY", "").strip()
+def _api_key(name="OPENAI_API_KEY"):
+    key = os.environ.get(name, "").strip()
     if not key or not key.isascii() or not key.isprintable() or " " in key:
-        raise ValueError("Set OPENAI_API_KEY to a valid API key")
+        raise ValueError(f"Set {name} to a valid API key")
     return key
 
 
@@ -90,7 +90,7 @@ def _output_text(reply, api):
 
 class Client:
     def __init__(self, agent=DEFAULT_AGENT, *, base_url=None, api="responses", timeout=180,
-                 model=None, effort="medium"):
+                 model=None, effort="medium", key_env="OPENAI_API_KEY"):
         if api not in _ENDPOINTS:
             raise ValueError("GPT API must be 'responses' or 'chat'")
         if not math.isfinite(timeout) or timeout <= 0:
@@ -104,7 +104,8 @@ class Client:
         self.api = api
         self.timeout = timeout
         self._url = _base_url(base_url) + _ENDPOINTS[api]
-        _api_key()  # Fail early without keeping credentials on the client.
+        self._key_env = key_env
+        _api_key(key_env)  # Fail early without keeping credentials on the client.
 
     def complete(self, instructions: str, prompt: str, *,
                  image: Path | None = None) -> tuple[str, dict]:
@@ -129,7 +130,7 @@ class Client:
 
         request = Request(self._url, data=json.dumps(payload).encode(),
                           headers={"Content-Type": "application/json"})
-        request.add_unredirected_header("Authorization", f"Bearer {_api_key()}")
+        request.add_unredirected_header("Authorization", f"Bearer {_api_key(self._key_env)}")
         # Plain HTTP is local only. Keep its bearer token out of environment proxies.
         proxy = ProxyHandler({}) if request.type == "http" else ProxyHandler()
         try:
