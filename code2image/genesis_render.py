@@ -30,7 +30,7 @@ class _Skin:
         k = min(neighbors, len(particles))
         self.rest = _tensor(particles)
         self.inverse = torch.linalg.inv(_tensor(gradients))
-        self.indices = torch.empty((len(centers), k), dtype=torch.long, device="cuda")
+        self.indices = torch.empty((len(centers), k), dtype=torch.long, device=self.rest.device)
         self.weights = torch.empty_like(self.indices, dtype=torch.float32)
         # Bound the temporary neighborhood tensor even for million-splat assets.
         self.chunk = max(1, 524288 // k)
@@ -38,7 +38,7 @@ class _Skin:
         for part in self._chunks():
             d, indices = tree.query(centers[part], k=np.arange(1, k + 1), workers=4)
             w = 1 / np.maximum(d, 1e-8) ** 2
-            self.indices[part] = torch.as_tensor(indices, device="cuda")
+            self.indices[part] = torch.as_tensor(indices, device=self.rest.device)
             self.weights[part] = _tensor(w / w.sum(axis=1, keepdims=True))
 
     def _chunks(self):
@@ -67,10 +67,17 @@ class _Body:
         self.name = obj["id"]
         self.solver = solver
         centers = asset["means"]
+        cov = asset["covariances"]
+        if "asset_scale" in obj:
+            scale = np.asarray(obj["asset_scale"], dtype=np.float32)
+            centers = centers * scale
+            cov = cov * scale[:, None] * scale[None, :]
         if solver != "rigid":
-            centers = centers + np.asarray(obj["position"])
+            rotation = np.asarray(obj.get("rotation", np.eye(3)), dtype=np.float32)
+            centers = centers @ rotation.T + np.asarray(obj["position"])
+            cov = rotation @ cov @ rotation.T
         self.centers = _tensor(centers)
-        self.cov = _tensor(asset["covariances"])
+        self.cov = _tensor(cov)
         if solver == "mpm":
             self.skin = _Skin(centers, initial[self.name + "__particles"],
                               initial[self.name + "__F"], neighbors)
@@ -100,31 +107,33 @@ class _Scene:
         with Image.open(scene["background"]) as bg:
             bg = bg.convert("RGB").resize((self.width, self.height), Image.Resampling.LANCZOS)
             self.background = _tensor(np.array(bg)) / 255
-        self.motion = out / "motion"
+        self.motion = Path(job.get("motion", out / "motion"))
         self.bodies = []
         colors, opacities = [], []
         with np.load(self.motion / "00000.npz", allow_pickle=False) as initial:
             for obj in scene["objects"]:
                 if not obj.get("asset"):
                     continue  # invisible collision proxy
-                solver = job["program"]["bodies"][obj["id"]]["solver"]
+                body = job["program"]["bodies"][obj["id"]]
+                solver = body["solver"]
+                # Do not blend disjoint clumps or spray back together after separation.
+                neighbors = 1 if body.get("material") in ("liquid", "sand") else job["neighbors"]
                 with np.load(obj["asset"], allow_pickle=False) as asset:
-                    self.bodies.append(_Body(obj, solver, asset, initial, job["neighbors"]))
+                    self.bodies.append(_Body(obj, solver, asset, initial, neighbors))
                     colors.append(asset["colors"])
                     opacities.append(asset["opacities"])
-        if not self.bodies:
-            raise ValueError("No Gaussian assets in the scene")
         self.ids = [b.name for b in self.bodies]
         self.offsets = np.cumsum([0] + [len(b.centers) for b in self.bodies])
         self.ranges = [slice(a, b) for a, b in zip(self.offsets, self.offsets[1:])]
-        self.opacity = _tensor(np.concatenate(opacities)).flatten()
+        self.opacity = _tensor(np.concatenate(opacities) if opacities else []).flatten()
         self.controls = out / "controls" if job["controls"] else None
         self.gaussians = out / "gaussians" if job["save_gaussians"] else None
         # Render RGB, displacement, correspondence weight and per-object indicators
         # together so every control sees exactly the same ordering and occlusion.
         channels = 6 + len(self.ids) if self.controls else 3
         self.features = self.opacity.new_zeros((len(self.opacity), channels))
-        self.features[:, :3] = _tensor(np.concatenate(colors))
+        if colors:
+            self.features[:, :3] = _tensor(np.concatenate(colors))
         if self.controls:
             self.controls.mkdir(exist_ok=True)
             for i, part in enumerate(self.ranges):
@@ -138,10 +147,16 @@ class _Scene:
     def world(self, frame):
         means = self.opacity.new_empty((len(self.opacity), 3))
         cov = self.opacity.new_empty((len(self.opacity), 3, 3))
+        present = []
         with np.load(self.motion / f"{frame:05d}.npz", allow_pickle=False) as motion:
             for body, part in zip(self.bodies, self.ranges):
-                body.place(motion, means[part], cov[part])
-        return means, cov
+                present.append(bool(motion.get(body.name + "__present", True)))
+                if present[-1]:
+                    body.place(motion, means[part], cov[part])
+                else:
+                    means[part] = 0
+                    cov[part] = 0
+        return means, cov, present
 
     def _flow(self, means, following):
         """Source-visible forward motion of Gaussian centers in pixels."""
@@ -172,17 +187,31 @@ class _Scene:
                             masks=pixels[..., 6:-1].movedim(-1, 0).cpu().numpy(),
                             flow=flow.cpu().numpy(), flow_valid=valid.cpu().numpy())
 
-    def draw(self, frame, means, cov, following):
-        from gsplat import rasterization
-
+    def draw(self, frame, means, cov, present, following):
         name = f"{frame:05d}.npz"
         if self.gaussians:
-            np.savez(self.gaussians / name, means=means.cpu().numpy(), covariances=cov.cpu().numpy())
+            np.savez(self.gaussians / name, means=means.cpu().numpy(),
+                     covariances=cov.cpu().numpy(), present=present)
+        # Keep stable mask channel IDs, even if all objects have been removed.
+        if not any(present):
+            if self.controls:
+                image = means.new_zeros((self.height, self.width, 7 + len(self.ids)))
+                self._save_controls(name, image, image[..., 0])
+            return self.background.mul(255).round().byte().cpu().numpy()
+        from gsplat import rasterization
+
         if self.controls:
-            self._flow(means, following)
+            self._flow(means, following[0] if following else None)
+            if following:
+                for exists, part in zip(following[2], self.ranges):
+                    if not exists:
+                        self.features[part, 3:6] = 0
+        keep = slice(None)
+        if not all(present):
+            keep = torch.as_tensor(np.repeat(present, np.diff(self.offsets)), device=means.device)
         pixels, alpha, _ = rasterization(
-            means=means, covars=cov, quats=None, scales=None, opacities=self.opacity,
-            colors=self.features, viewmats=self.view[None], Ks=self.K[None],
+            means=means[keep], covars=cov[keep], quats=None, scales=None, opacities=self.opacity[keep],
+            colors=self.features[keep], viewmats=self.view[None], Ks=self.K[None],
             width=self.width, height=self.height, near_plane=_NEAR, packed=True,
             render_mode="RGB+ED" if self.controls else "RGB",
         )
@@ -223,7 +252,7 @@ def main():
         current = scene.world(0)
         for frame in range(count):
             future = scene.world(frame + 1) if scene.controls and frame + 1 < count else None
-            rgb = scene.draw(frame, *current, future[0] if future else None)
+            rgb = scene.draw(frame, *current, future)
             stream.write(rgb.tobytes())
             if frame + 1 < count:
                 current = future or scene.world(frame + 1)

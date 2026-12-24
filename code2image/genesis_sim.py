@@ -30,26 +30,37 @@ def _fixed(body):
 
 def _morph(obj, fixed):
     pos, size = tuple(obj["position"]), tuple(obj["size"])
+    pose = dict(pos=pos)
+    if "rotation" in obj:
+        rotation = np.asarray(obj["rotation"], dtype=np.float64)
+        if (rotation.shape != (3, 3) or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4)
+                or np.linalg.det(rotation) < 0):
+            raise ValueError(f"{obj['id']}: invalid initial rotation")
+        pose["quat"] = tuple(map(float, gs.utils.geom.R_to_quat(rotation)))
     if obj["shape"] == "plane":
         if not fixed:
             raise ValueError("Genesis planes must be static")
-        return gs.morphs.Plane(pos=pos)
+        return gs.morphs.Plane(**pose)
     if obj["shape"] == "sphere":
-        return gs.morphs.Sphere(pos=pos, radius=size[0] / 2, fixed=fixed)
+        return gs.morphs.Sphere(**pose, radius=size[0] / 2, fixed=fixed)
     if obj["shape"] == "box":
-        return gs.morphs.Box(pos=pos, size=size, fixed=fixed)
+        return gs.morphs.Box(**pose, size=size, fixed=fixed)
     if obj["shape"] == "mesh" and obj["mesh"]:
         # Registration already put this OBJ in metres with Z up and a local origin.
-        return gs.morphs.Mesh(file=obj["mesh"], pos=pos, fixed=fixed, file_meshes_are_zup=True)
+        options = dict(convexify=True, decompose_object_error_threshold=0.) if obj.get("hollow") else {}
+        return gs.morphs.Mesh(file=obj["mesh"], **pose, fixed=fixed, file_meshes_are_zup=True, **options)
     raise ValueError(f"{obj['id']}: missing mesh or unsupported shape {obj['shape']}")
 
 
-def _material(body, cls, *, couple_mpm):
+def _material(body, cls, *, couple_mpm, dt, hollow_dx=None):
     if body["solver"] != "mpm":
         # Rigid contacts use _bounce. Only a mixed scene needs the MPM coupling law.
+        # Coupling is evaluated at grid nodes. A thin wall can fall between
+        # nodes entirely if the interaction distance is fixed in meters.
+        options = dict(coup_softness=hollow_dx) if hollow_dx else {}
         return cls(rho=body["density"], friction=body["friction"], needs_coup=couple_mpm,
                    coup_friction=body["friction"],
-                   coup_restitution=body["restitution"] if couple_mpm else 0.0)
+                   coup_restitution=body["restitution"] if couple_mpm else 0.0, **options)
     if body["mass"] is not None or _fixed(body):
         raise ValueError("Use density for MPM and hold/release events to pin it")
     kwargs = dict(E=body["young"], nu=body["poisson"], rho=body["density"], sampler="regular")
@@ -57,6 +68,11 @@ def _material(body, cls, *, couple_mpm):
         kwargs.update(use_von_mises=True, von_mises_yield_stress=body["yield_stress"])
     elif body["material"] == "sand":
         kwargs["friction_angle"] = body["friction_angle"]
+    elif body["material"] == "liquid":
+        # Liquid projects F to pure volume each tick. Its transient shear strain
+        # is approximately dt * sym(grad v), so mu * dt approximates dynamic viscosity.
+        viscosity = body.get("kinematic_viscosity", 0.)
+        kwargs.update(viscous=viscosity > 0, mu=body["density"] * viscosity / dt)
     return cls(**kwargs)
 
 
@@ -70,6 +86,8 @@ def _domain(job):
             levels.append(obj["position"][2])
         else:
             center, half = np.array(obj["position"]), np.array(obj["size"]) / 2
+            if "rotation" in obj:
+                half = np.abs(obj["rotation"]) @ half
             extents.extend((center - half, center + half))
     lo, hi = np.min(extents, axis=0), np.max(extents, axis=0)
     lo[2] = min([lo[2], *levels])
@@ -93,7 +111,9 @@ def _build(job, material_types):
             nu = b["poisson"]
             speed = math.sqrt(b["young"] * (1 - nu) / (b["density"] * (1 + nu) * (1 - 2 * nu)))
             speed += math.dist(b["velocity"], (0, 0, 0))
-            steps = max(steps, math.ceil(density / fps * max(50, speed / 0.4)))
+            steps = max(steps, math.ceil(density / fps * max(51, speed / 0.4)))
+            if b["material"] == "liquid":
+                steps = max(steps, math.ceil(8 * b.get("kinematic_viscosity", 0.) * density**2 / fps))
     dt = 1.0 / (fps * steps)
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(dt=dt, substeps=1, gravity=tuple(job["program"]["gravity"])),
@@ -108,8 +128,10 @@ def _build(job, material_types):
         name = obj["id"]
         b = bodies[name]
         cls = material_types[name] if material_types is not None else materials[b["material"]]
+        material = _material(b, cls, couple_mpm=bool(soft), dt=dt,
+                             hollow_dx=1 / density if soft and obj.get("hollow") else None)
         entities[name] = scene.add_entity(
-            morph=_morph(obj, _fixed(b)), material=_material(b, cls, couple_mpm=bool(soft)),
+            morph=_morph(obj, _fixed(b)), material=material,
             vis_mode="particle" if b["solver"] == "mpm" else "visual")
     # Genesis 0.3.14 eagerly builds an EGL renderer even with show_viewer=False.
     # Rasterizer.build() returns early with no context. Detach only this scene's
@@ -143,14 +165,22 @@ def _initialize(entities, bodies, particle_size):
             if b["mass"] is not None:
                 e.set_mass(float(b["mass"]))
             masses[name] = float(e.get_mass())
-            # Initial axes are identity. Free joints have 3 linear and 3 angular DOFs.
-            e.set_dofs_velocity(_tensor([*b["velocity"], *b["angular_velocity"]]))
+            # Free joints use world-space translation and link-local spin.
+            angular = gs.utils.geom.quat_to_R(e.get_quat()).T @ _tensor(b["angular_velocity"])
+            e.set_dofs_velocity(torch.cat((_tensor(b["velocity"]), angular)))
     return masses
 
 
-def _save_frame(folder, frame, bodies, entities):
+def _save_frame(folder, frame, bodies, entities, removed=None):
     data = {}
+    if removed is not None:
+        for name in removed:
+            data[name + "__pos"] = np.zeros(3, np.float32)
+            data[name + "__rot"] = np.eye(3, dtype=np.float32)
+            data[name + "__present"] = False
     for name, e in entities.items():
+        if removed is not None:
+            data[name + "__present"] = True
         if bodies[name]["solver"] == "mpm":
             state = e.get_state()
             data[name + "__particles"] = _numpy(state.pos).reshape(-1, 3)
@@ -166,6 +196,37 @@ def _save_frame(folder, frame, bodies, entities):
         if not np.isfinite(value).all():
             raise FloatingPointError(f"{key} diverged at frame {frame}. Increase physics substeps.")
     np.savez(folder / f"{frame:05d}.npz", **data)
+    return data
+
+
+def _particle_proximity(world, data, spacing):
+    """Frame-level geometry estimates only. Never feed these back into solver triggers."""
+    from scipy.spatial import cKDTree
+
+    pairs = set()
+    for a, b in combinations(sorted(world.objects), 2):
+        if a not in world.soft and b not in world.soft:
+            continue
+        if a not in world.soft:
+            a, b = b, a
+        pts = data[a + "__particles"]
+        obj = world.objects[b]
+        if b in world.soft:
+            tree = cKDTree(data[b + "__particles"])
+            near = np.isfinite(tree.query(pts, distance_upper_bound=1.5 * spacing)[0]).any()
+        else:
+            local = (pts - data[b + "__pos"]) @ data[b + "__rot"]
+            if obj["shape"] == "plane":
+                near = local[:, 2].min() <= spacing
+            elif obj["shape"] == "sphere":
+                near = np.linalg.norm(local, axis=1).min() <= obj["size"][0] / 2 + spacing
+            else:
+                # Mesh geometry is approximated by its oriented box for diagnostics.
+                gap = np.maximum(np.abs(local) - .5 * np.asarray(obj["size"]), 0.)
+                near = np.linalg.norm(gap, axis=1).min() <= spacing
+        if near:
+            pairs.add(tuple(sorted((a, b))))
+    return pairs
 
 
 def _change_velocity(e, soft, vector, *, additive):
@@ -191,6 +252,42 @@ def _mpm_wrench(e, mass, force, torque, dt):
         dw = torch.linalg.pinv(inertia, hermitian=True) @ (torque * dt)
         dv = dv + torch.linalg.cross(dw.expand_as(r), r)
     e.set_particles_vel(e.get_particles_vel() + dv)
+
+
+def _contain(world):
+    """Supplement grid coupling at sub-cell walls without resetting particle history."""
+    from .video_edit.interventions import project_fill
+
+    for name in world.soft:
+        container = world.objects[name].get("fill", {}).get("container")
+        cavity = world.objects.get(container, {}).get("cavity")
+        if not cavity:
+            continue
+        e, vessel = world.entities[name], world.entities[container]
+        solver, tick = e.solver, e.sim.cur_substep_local
+        state = solver.get_state(tick)
+        block = slice(e.particle_start, e.particle_start + e.n_particles)
+        # set_particles_pos would reset F, C and Jp. Update only pos/vel in
+        # a complete solver snapshot, preserving every other body's state.
+        pos = state.pos.as_subclass(torch.Tensor)[0, block]
+        vel = state.vel.as_subclass(torch.Tensor)[0, block]
+        R = gs.utils.geom.quat_to_R(vessel.get_quat())
+        origin = vessel.get_pos()
+        offset = pos - origin
+        wall = vessel.get_vel() + torch.linalg.cross(vessel.get_ang().expand_as(offset), offset)
+        local, relative = offset @ R, (vel - wall) @ R
+        if name not in world.fills:
+            widths = _tensor(cavity["half_widths"])
+            xy = local[:, :2] / widths
+            radius = torch.linalg.vector_norm(xy, dim=1) if cavity["section"] == "round" else xy.abs().amax(1)
+            inside = (radius <= 1) & (local[:, 2] >= cavity["bottom"]) & (local[:, 2] < cavity["rim"])
+        else:
+            widths, inside = world.fills[name]
+        next_inside = project_fill(local, relative, inside, widths, cavity)
+        world.fills[name] = widths, next_inside
+        pos.copy_(local @ R.T + origin)
+        vel.copy_(relative @ R.T + wall)
+        solver.set_state(tick, state)
 
 
 def _normal(a, b, objects, entities, contact):
@@ -223,6 +320,7 @@ class _Simulation:
         self.bodies = job["program"]["bodies"]
         self.objects = {obj["id"]: obj for obj in job["scene"]["objects"]}
         self.soft = {k for k, b in self.bodies.items() if b["solver"] == "mpm"}
+        self.fills = {}
         self.masses = _initialize(entities, self.bodies, job["particle_size"])
         self.held = {}
         self.active = []
@@ -342,6 +440,8 @@ class _Simulation:
         moving = self.masses.keys() - self.soft - self.held.keys()
         before = {k: self.entities[k].get_vel().clone() for k in moving} if self.counts else {}
         self.scene.step(update_visualizer=False)
+        if self.soft:
+            _contain(self)
         # Read all pairs before changing any velocities or constrained poses.
         current = set()
         arrivals = {}
@@ -371,15 +471,36 @@ def simulate(job, material_types=None):
     gs.init(backend=backend, seed=job["seed"], logging_level=logging.WARNING)
     try:
         world = _Simulation(job, *_build(job, material_types))
+        timeline, removed = {}, None
+        if job.get("video_edit"):
+            from .video_edit.interventions import schedule, intervene
+            timeline = schedule(job)
+            removed = set()
+            world.log["interventions"] = []
         frames, steps = job["scene"]["frames"], world.steps
         print(f"Genesis: {frames} frames, {steps} ticks/frame, dt={world.dt:g}s", flush=True)
-        last = (frames - 1) * steps
-        for tick in range(last + 1):
-            world.triggers(tick)
-            if tick % steps == 0:
-                _save_frame(folder, tick // steps, world.bodies, world.entities)
-            if tick < last:
-                world.advance(tick)
+        # Material changes may alter the stable step size. Recompute ticks from
+        # video time so the prefix and all later intervention times stay exact.
+        nearby = set()
+        for frame in range(frames):
+            edits = timeline.get(frame * job["substeps"])
+            if edits:
+                world = intervene(job, world, edits, removed)
+                world.log.setdefault("step_changes", []).append(
+                    dict(frame=frame, substeps=world.steps, dt=world.dt))
+            start = frame * world.steps
+            for tick in range(start, start + (world.steps if frame + 1 < frames else 1)):
+                world.triggers(tick)
+                if tick == start:
+                    data = _save_frame(folder, frame, world.bodies, world.entities, removed)
+                    if world.soft and job.get("video_edit"):
+                        current = _particle_proximity(world, data, job["particle_size"])
+                        for pair in sorted(current - nearby):
+                            world.log["contacts"].append(dict(pair=pair, time=frame / job["scene"]["fps"],
+                                                              method="particle_proximity"))
+                        nearby = current
+                if frame + 1 < frames and world.masses:
+                    world.advance(tick)
         world.log["unfired"] = [dict(index=i, event=ev) for i, ev in world.pending.items()]
         (out / "events.json").write_text(json.dumps(world.log, indent=2, allow_nan=False) + "\n")
         return world.log

@@ -68,7 +68,7 @@ def server(args, variant):
 
 
 @contextmanager
-def local_service(args, name, command, devices, port):
+def local_service(args, name, command, devices, port, *, env_overrides=None):
     executable = shutil.which(command[0])
     if executable is None:
         option = "--planner-url" if name == "planner" else (
@@ -77,6 +77,8 @@ def local_service(args, name, command, devices, port):
             f"Cannot start {name}: SGLang executable {command[0]!r} not found. "
             f"Set SGLANG_BIN to the path to sglang or use {option} for an existing service.")
     env = worker_environment(executable, ",".join(devices))
+    if env_overrides:
+        env.update(env_overrides)
     url = f"http://127.0.0.1:{port}"
     log = args.out / f"{name}.log"
     with socket.socket() as probe:

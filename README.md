@@ -12,6 +12,8 @@
 
 **[PhyCoVE 双视频编辑](docs/phycove_render.md)** 从编辑后的刚体位姿重渲染草稿，用 Qwen3.8-27B 增强提示词，再把源视频和运动草稿一起交给 MiniMax-H3 Ref2VA。用 `.venv/bin/python -m code2image.bench.phycove_render prepare` 查看六个样例，在 GPU 节点用 `bash scripts/run_phycove_render_8gpu.sh` 生成。
 
+**[PhyCoVE 成片评分](docs/phycove_score.md)** 用 `bash scripts/score_h3_phycove.sh` 对已有 H3 成片计算本地 Qwen 的 EA、PC、Joint 和网格近似分 CF_proxy。准备好 SAM 2 和 CoTracker3 后可用 `--cf auto` 计算基于跟踪的 CF。
+
 **[CodingDINO 视频重建](docs/codingdino.md)** 用 `bash scripts/run_codingdino_8gpu.sh --limit 8` 从 PhyCoVE 取 4 段仿真和 4 段实拍源视频，生成可编辑的 Three.js 代码、逐帧渲染视频和离线对比页。去掉 `--limit 8` 处理全部 PhyCoVE 源视频。
 
 **[PyBullet × VideoPhy-1 八卡对照实验](docs/videophy.md)** 保留原有的刚体草稿实验。入口为 `bash scripts/run_videophy_8gpu.sh`。

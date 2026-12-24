@@ -35,8 +35,11 @@ def options(argv=None):
     group.add_argument("--suite", choices=("pilot", "rigid"), default="pilot")
     group.add_argument("--case", action="append", help="scene/case_id, repeatable")
     parser.add_argument("--draft-root", type=Path, help="use existing drafts at DIR/scene/case_id.mp4")
-    parser.add_argument("--no-preview", action="store_true",
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--no-preview", action="store_true",
                         help="prepare inputs without decoding the target or writing comparisons")
+    layout.add_argument("--triptych", action="store_true",
+                        help="write only Source | Target | Output for each H3 result (run or compare)")
     parser.add_argument("--limit", type=inference.positive)
     parser.add_argument("--arms", nargs="+", choices=ARMS, default=["dual"])
     parser.add_argument("--seed", type=int, default=42)
@@ -48,6 +51,8 @@ def options(argv=None):
                         help="optional previously rendered source-only results for comparison")
     inference.add_h3_options(parser)
     args = parser.parse_args(argv)
+    if args.triptych and args.stage not in ("run", "compare"):
+        parser.error("--triptych requires run or compare")
     for key in ("data", "out", "pe_model", "baseline", "draft_root"):
         val = getattr(args, key)
         if val:
@@ -227,6 +232,13 @@ def generate(args, cases):
             inference.generate_video(args, url, path, params, verify=check_generated)
 
 
+def triptych(source, target, output, destination):
+    """Only this post-generation step needs the target clip."""
+    phycove_media.check_clip(target)
+    check_generated(output)
+    phycove_media.compare([("Source", source), ("Target", target), ("Output", output)], destination)
+
+
 def compare(args, edit, case):
     name = case["case"]
     folder = args.out / "cases" / name
@@ -243,8 +255,11 @@ def compare(args, edit, case):
         candidate = video_path(args, case, arm)
         if not candidate.is_file():
             raise FileNotFoundError(candidate)
-        phycove_media.compare([*panels, (f"H3 + Qwen ({arm})", candidate), gt],
-                             folder / f"comparison_{arm}_s{args.seed}.mp4")
+        destination = folder / f"comparison_{arm}_s{args.seed}.mp4"
+        if args.triptych:
+            triptych(Path(case["source"]), gt[1], candidate, destination)
+        else:
+            phycove_media.compare([*panels, (f"H3 + Qwen ({arm})", candidate), gt], destination)
 
 
 def main(argv=None):

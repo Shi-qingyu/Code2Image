@@ -1,11 +1,13 @@
-"""Run M1 of the PhyCoVE video editing pilot, through source scene planning."""
+"""Run PhyCoVE video editing through 3DGS drafts, H3 generation and comparison."""
 
 import argparse
+import math
 from collections import defaultdict
 import os
 from pathlib import Path
 import sys
 
+from ..bench import inference
 from ..segmentation import DEFAULT_SAM3
 from . import dataset
 from .pipeline import Pipeline, STAGES
@@ -23,7 +25,7 @@ def options(argv=None):
     p.add_argument("--split", choices=["simulation", "real"], default="simulation")
     p.add_argument("--case", action="append", help="scene/case_id, repeatable")
     p.add_argument("--start-at", choices=STAGES, default="prepare")
-    p.add_argument("--stop-after", choices=STAGES, default="scene")
+    p.add_argument("--stop-after", choices=STAGES)
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                    help="reuse complete, matching stages (default on)")
     p.add_argument("--dry-run", action="store_true")
@@ -41,13 +43,83 @@ def options(argv=None):
     p.add_argument("--gpt-base-url", default=os.getenv("OPENAI_BASE_URL"))
     p.add_argument("--repairs", type=int, default=1, help="additional format repairs per request")
     p.add_argument("--reviews", type=int, default=2, help="additional source observation rounds")
+    assets = p.add_argument_group("M2/M3 registration and 3DGS rendering")
+    assets.add_argument("--sam3d-python", default=os.getenv("SAM3D_PYTHON", ROOT / ".venv-sam3d/bin/python"))
+    assets.add_argument("--sam3d-repo", type=Path,
+                        default=os.getenv("SAM3D_REPO", ROOT / "third_party/sam-3d-objects"))
+    assets.add_argument("--sam3d-config", type=Path, default=os.getenv("SAM3D_CONFIG"))
+    assets.add_argument("--sam3d-device", default=devices[0])
+    assets.add_argument("--width", type=int, default=640, help="16:9 draft width, multiple of 32")
+    physics = p.add_argument_group("M4/M5 inverse physics and counterfactual edits")
+    physics.add_argument("--genesis-python", default=os.getenv("GENESIS_PYTHON", ROOT / ".venv-genesis/bin/python"))
+    physics.add_argument("--genesis-device", default=devices[0])
+    physics.add_argument("--backend", choices=["cpu", "gpu"], default="gpu", help="Genesis only")
+    physics.add_argument("--substeps", type=int, default=16)
+    physics.add_argument("--particle-size", type=float, default=.01, help="MPM particle spacing in meters")
+    physics.add_argument("--grid-density", type=inference.positive, default=64, help="MPM cells per meter")
+    physics.add_argument("--mpm-bounds", nargs=6, type=float, metavar=("X0","Y0","Z0","X1","Y1","Z1"),
+                         help="MPM domain in meters, default fit to the scene with padding")
+    physics.add_argument("--fit-trials", type=int, default=12, help="Genesis evaluations per fit round")
+    physics.add_argument("--skip-replay-check", action="store_true",
+                         help="continue past failed M4 fit and replay reviews, keeping metrics and M5 checks")
+    physics.add_argument("--max-contact-error", type=float, default=2., help="source contact tolerance in frames")
+    physics.add_argument("--max-center-error", type=float, default=.03, help="fraction of image diagonal")
+    refine = p.add_argument_group("H3 refinement")
+    refine.add_argument("--draft-root", type=Path,
+                        help="published DIR/scene/case_id.mp4 files for --start-at refine")
+    refine.add_argument("--noise-mode", choices=("global", "none"), default="global",
+                        help="initialize from the noised draft (default) or run legacy dual references")
+    refine.add_argument("--noise-strength", type=float,
+                        help="target video sigma in (0, 1), default 0.5 for global")
+    refine.add_argument("--pe-samples", type=int, default=12, help="paired frames per clip for Qwen")
+    refine.add_argument("--pe-devices", help="Qwen PE GPU IDs (default first two H3 devices)")
+    inference.add_h3_options(p)
+    # At shift=12, sigma=0.5 leaves only 4 updates on the standard 50-step grid.
+    p.set_defaults(steps=None)
     args = p.parse_args(argv)
+    if args.steps is None:
+        args.steps = 200 if args.noise_mode == "global" else 50
+    if args.stop_after is None:
+        args.stop_after = "refine" if args.start_at == "refine" else "scene"
+    if args.draft_root is not None:
+        if args.start_at != "refine":
+            p.error("--draft-root requires --start-at refine")
+        args.draft_root = args.draft_root.expanduser().resolve()
+    args.devices = [s.strip() for s in args.devices.split(",") if s.strip()]
+    args.pe_devices = args.pe_devices or ",".join(args.devices[:2])
+    if args.noise_mode == "global":
+        if args.noise_strength is None:
+            args.noise_strength = 0.5
+        if not 0 < args.noise_strength < 1 or args.steps < 2:
+            p.error("global requires 0 < --noise-strength < 1 and --steps >= 2")
+        if args.stop_after == "refine" and args.ref2va_url:
+            p.error("global requires the local draft-init H3 pipeline. Remove --ref2va-url "
+                    "or explicitly select --noise-mode none for legacy dual references")
+    elif args.noise_strength is not None:
+        p.error("--noise-strength requires --noise-mode global")
+    if args.stop_after == "refine" and not args.ref2va_url and (
+            not args.devices or len(set(args.devices)) != len(args.devices) or len(args.devices) % args.tp):
+        p.error("local H3 requires distinct --devices with a count divisible by --tp")
+    if not 2 <= args.pe_samples <= 96:
+        p.error("--pe-samples must be between 2 and 96")
     if min(args.seed, args.repairs, args.reviews) < 0:
         p.error("seed, repairs and reviews must be nonnegative")
+    if args.width <= 0 or args.width % 32 or min(args.fit_trials, args.substeps) <= 0:
+        p.error("width must be a positive multiple of 32 and trials and substeps positive")
+    if not math.isfinite(args.particle_size) or args.particle_size <= 0:
+        p.error("--particle-size must be finite and positive")
+    if args.mpm_bounds:
+        low, high = args.mpm_bounds[:3], args.mpm_bounds[3:]
+        if not all(map(math.isfinite, args.mpm_bounds)) or any(a >= b for a, b in zip(low, high)):
+            p.error("--mpm-bounds requires finite lower < upper on every axis")
+        args.mpm_bounds = [low, high]
+    if not (0 <= args.max_contact_error <= 96 and 0 <= args.max_center_error <= 1):
+        p.error("invalid contact/center error tolerance")
     if STAGES.index(args.start_at) > STAGES.index(args.stop_after):
         p.error("--start-at must precede or equal --stop-after")
-    for key in ("data", "out", "qwen_model", "sam3_model"):
+    for key in ("data", "out", "qwen_model", "sam3_model", "sam3d_repo"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
+    args.sam3d_config = (args.sam3d_config or args.sam3d_repo / "checkpoints/hf/pipeline.yaml").expanduser().resolve()
     return args
 
 
@@ -59,7 +131,12 @@ def run(args):
     print(f"{args.split}: {counts['sources']} sources, {counts['edits']} edits. "
           f"Selected {len(groups)} sources, {len(cases)} edits.", flush=True)
     failed = False
+    # A standalone H3 run needs the published videos, not the reconstruction workers.
+    published = []
     for group in groups.values():
+        if args.start_at == "refine":
+            published.extend(group)
+            continue
         pipeline = Pipeline(args, group)
         try:
             pipeline.run()
@@ -67,6 +144,15 @@ def run(args):
             print(f"{group[0].scene}: {exc}", file=sys.stderr)
             failed = True
         failed |= pipeline.failed
+        if args.stop_after == "refine":
+            published.extend(group if args.dry_run else pipeline.published)
+    if published:
+        from .refine import run as refine
+        try:
+            refine(args, published)
+        except Exception as exc:
+            print(f"refine: {exc}", file=sys.stderr)
+            failed = True
     return int(failed)
 
 

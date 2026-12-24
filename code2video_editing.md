@@ -1,5 +1,7 @@
 # Code2Video 物理视频编辑实施计划
 
+**默认成片路径为 M7 全局草稿加噪。** 在仓库根目录运行 `bash scripts/run_code2video_editing.sh`，默认处理同一源片的加速和定时删除，逐条写出 H3 成片及三栏对比。已有两条 CPU 草稿时，可用 `bash scripts/run_ball_box_rebound_draft_init.sh` 直接运行 H3。详见 [M2–M7 运行指南](docs/code2video_editing_m2_m5.md)。
+
 **第一轮只做 PhyCoVE 的子集，先让同一段源视频生成一份能重放的物理程序，再从这份程序派生多个编辑。** M0 可直接使用现有脚本。新增代码从 M1 开始，每次实现一个里程碑，保存中间结果，按该节的验收条件决定能否进入下一步。文末有可直接交给 agent 的首个任务。
 
 ## 1. 最终要交付什么
@@ -59,7 +61,7 @@ flowchart TD
 | M3 · 源片视觉重放 | 从视频估计逐帧位姿，直接驱动资产 | 跟踪和单目配准损失了多少精度？ |
 | M4 · 源片物理重放 | GPT 编写物理程序并根据 Genesis 重放误差迭代 | 不编辑时，物理程序能否复现源片的因果链？ |
 | M5 · 物理编辑 | GPT 补丁 + Genesis，渲染编辑草稿 | 指令是否改变了正确的对象及后续碰撞？ |
-| M6–M7 · 成片 | 源片与预测草稿双参考，再单独试验草稿 latent 加噪 | 物理后果能否保留到成片，外观是否改善？ |
+| M6–M7 · 成片 | 默认源片作外观参考，草稿加噪初始化目标 latent。保留双参考对照 | 物理后果能否保留到成片，外观是否改善？ |
 
 Oracle 表示诊断时使用了真值。M0 可与 M1 并行开展，M2 的真值实验依赖 M1 产出的掩码，缺少真值的实拍样例跳过这两项。正式预测从 M1 的源片观测和 M2 的源片资产进入 M3，不能依赖任何 Oracle 产物。
 
@@ -99,7 +101,7 @@ outputs/code2video_editing/<run>/<mode>/<split>/
     intent.json  patch.json  checks.json  diff.json  scene.json  physics.phys  program.json
     attempts/<stage>/<round>/  edit_review.json
     interventions.json  motion/  events.json  controls/  draft.mp4
-    pe_source.json  pe_dual.json  <arm>/{request.json,edited.mp4}
+    pe_dual.json  output.request.json  output.mp4  comparison.mp4
   drafts/<scene>/<case_id>.mp4
 ```
 
@@ -236,7 +238,7 @@ body("star_ball", gs.materials.Rigid, mass=0.2, friction=0.3, restitution=0.6,
 
 **验收**　空补丁与源重放在约定数值容差内一致。加速只改变指定初始向量，后续影响来自求解器。删除足球时 `i<48` 状态与源重放一致，`i=48` 起无足球像素、无其碰撞和残余触发。比较两次事件日志，确认下游物体没有按源片时间表自动启动。用手写测试补丁对照 GPT 输出，区分指令理解与执行错误。
 
-### M6 · Qwen PE 与 H3 双视频渲染
+### M6 · Qwen PE 与 H3 双视频渲染（`--noise-mode none`）
 
 新增 `refine.py`。复用 [phycove_pe.py](code2image/bench/phycove_pe.py)、[phycove_render.parameters](code2image/bench/phycove_render.py)、[h3.py](code2image/bench/h3.py) 和 [inference.py](code2image/bench/inference.py)。[genesis_pipeline._request](code2image/genesis_pipeline.py) 目前只传一条草稿，编辑任务需显式传入源视频。
 
@@ -268,40 +270,61 @@ bash scripts/run_phycove_render_8gpu.sh \
 
 明确区分三种操作。M6 用完整 MP4 作参考。当前本地 SGLang 的 `imgvid_cond_noise_aug_for_inference` 控制共享视觉参考条件，`a·clean + (1−a)·ε` 中 `a=1` 表示干净条件。这里要研究的是**用加噪草稿初始化待生成的视频 latent**。仅改这个参考参数或给 RGB 视频叠噪都无法实现该实验。
 
-1. 由 GPT coding agent 设计并实现服务端代码、调度适配和回归测试。固定并记录 SGLang 版本，核实当前的 `runtime/pipelines/minimax_h3_pipeline.py`、`condition_noise.py`、`denoise_loop.py`。在仓库维护可选扩展或版本化补丁，将初始化阶段插在 `TimestepPreparation` 与 `Denoising` 之间。默认 `--noise-mode none`，服务未声明支持时拒绝 `global / masked`。保留 M6 原始请求路径。
+1. 默认 `--noise-mode global` 使用本地 SGLang 1.0.0 [扩展](code2image/video_edit/h3_draft_pipeline/__init__.py)。H3 只接收源片作为外观参考，原始编辑指令直接写入提示词，跳过双视频 PE。视觉编码阶段单独编码草稿。在 `TimestepPreparation` 与 `Denoising` 之间初始化，服务端必须写出与请求匹配的 `draft_init.json`。旧双参考对照用 `--noise-mode none`。
 2. 用 H3 的 VAE、归一化和目标时间空间网格编码草稿，处理实际目标帧数、补边和 latent 打包。读取真实调度表 `batch.extra["minimax_h3_sigmas"]`，选取起点 `k` 并复用原目标噪声。当前实现对应 `z_k = (1−σ_k)·z_draft + σ_k·ε`，模型时间为 `1−σ_k`。只替换 `minimax_h3_denoise_state` 中 `initial_video_rows` 的目标部分，保留参考行，按调度表副本从同一 `k` 继续采样。
-3. 音视频调度长度和起点必须同步。为音频准备同一阶段的有效初态，或明确实现并标注独立的无音频实验。缺少兼容策略时停止该组。记录实际 `σ_k`、采样次数、噪声种子、草稿摘要和服务版本，纳入缓存签名。
-4. 先测全局初始化，再测局部初始化。每帧合并受影响物体在源片和草稿中的区域，包含删除后的空洞、旧位置、新位置和受影响的阴影。时空膨胀、羽化后投影到 latent 网格。区域内用草稿，区域外用同一噪声、同一 `σ_k` 的源片 latent。保留源视频参考与 PE。
+3. 本版为无音轨实验。两路调度从同一索引开始，音频用零归一化 latent 先验及其自身的噪声强度，跳过音频 VAE 解码。默认 `--steps 200 --noise-strength 0.5`。记录实际 `σ_k`、采样次数、噪声种子、草稿摘要和服务版本。缓存按完整步数、期望强度、种子、输入摘要、服务及代码版本区分。
+4. 局部初始化尚未实现。后续可合并受影响物体在源片和草稿中的区域，包含删除后的空洞、旧位置、新位置和受影响的阴影。时空膨胀、羽化后投影到 latent 网格。区域内用草稿，区域外用同一噪声、同一 `σ_k` 的源片 latent。
 
-**验收**　`none` 复现原路径。用小张量测试纯噪声端点、干净端点、全零和全一掩码、参考行不变及调度长度。固定双参考、PE 和种子，比较 `none / global / masked` 的接触时差、外观、背景变化和实际步数。不能用少跑几步带来的差异直接推断草稿条件有效。
+**验收**　`none` 复现原路径。用小张量测试实际 σ 与起点选择、参考行不变及同步调度长度。比较 `none / global` 的接触时差、外观、背景变化和实际步数。比较时同时记录参考视频数量、PE 和实际去噪步数的差异。
 
 ## 4. 运行、测试与交付
 
-### 计划新增的命令行接口
+### M1 启动指令
 
-以下命令供 coding agent 实现和验收，当前仓库尚未提供。`--out` 指向单次实验根目录，程序追加 `<mode>/<split>`。`--case` 可重复，`--split` 默认 `simulation`。`--dry-run` 仅列计划、缓存命中和缺失依赖，不加载模型或发请求。
+M1 已支持运行到 `scene`。首次启动请查看 [M1 环境变量和完整启动命令](docs/code2video_editing_m1.md#启动指令)。`--out` 指向单次实验根目录，程序追加 `<mode>/<split>`。`--case` 可重复，`--split` 默认 `simulation`。
 
 ```bash
+# 在仓库根目录检查缓存和缺失依赖，不加载模型或发请求
+.venv/bin/python -m code2image.video_edit run --dry-run
+
+# 仅生成观测、意图和跟踪结果，无需 GPT 密钥
+.venv/bin/python -m code2image.video_edit run --stop-after track
+
 # GPT_MODEL 由部署环境提供。两条指令共享跟踪和 GPT 物理场景计划
 .venv/bin/python -m code2image.video_edit run \
   --data data/PhyCoVE --out outputs/code2video_editing/pilot --mode predicted \
   --case ball_box_rebound/edit_fast_initial_velocity \
   --case ball_box_rebound/edit_remove_football_at_2s \
-  --gpt-model "$GPT_MODEL" --gpt-effort medium --stop-after scene
+  --gpt-model "$GPT_MODEL" --gpt-effort medium --resume --stop-after scene
+```
 
+### M2–M7 启动指令
+
+直接调用 Python 时保留 M1 的默认终点 `scene`。用 `--stop-after assets` 运行至资产重建，`pose` 生成视觉重放，`replay` 验证冻结源程序，`render` 生成并审核编辑草稿。
+
+```bash
 # M4 先跑到不编辑的物理重放
 .venv/bin/python -m code2image.video_edit run \
   --data data/PhyCoVE --out outputs/code2video_editing/pilot --mode predicted \
   --case ball_box_rebound/edit_fast_initial_velocity --resume \
   --gpt-model "$GPT_MODEL" --gpt-effort medium --stop-after replay
 
-# M5–M6 复用冻结的物理程序，执行编辑并生成对照组
-bash scripts/run_code2video_editing_8gpu.sh \
+# M5 复用冻结的物理程序，执行编辑并渲染
+bash scripts/run_code2video_editing.sh \
   --data data/PhyCoVE --out outputs/code2video_editing/pilot --mode predicted \
   --case ball_box_rebound/edit_fast_initial_velocity --resume \
-  --gpt-model "$GPT_MODEL" --gpt-effort medium --arms source draft_text dual \
-  --noise-mode none --seed 42 --stop-after refine
+  --gpt-model "$GPT_MODEL" --gpt-effort medium --seed 42 --stop-after render
 
+# M7 读取已发布的草稿，生成 H3 成片及 Source | Target | Output 对比
+bash scripts/run_code2video_editing.sh --start-at refine \
+  --case ball_box_rebound/edit_fast_initial_velocity --seed 42
+```
+
+### 后续里程碑的计划接口
+
+当前 `evaluate` 尚未接入该 CLI。下面的评测命令供后续实现使用。
+
+```bash
 # 预测产物冻结后，仅由评测进程读取真值
 .venv/bin/python -m code2image.video_edit evaluate \
   --data data/PhyCoVE --out outputs/code2video_editing/pilot --mode predicted \
@@ -309,7 +332,7 @@ bash scripts/run_code2video_editing_8gpu.sh \
 ```
 
 - 阶段顺序为 `prepare → observe → track → scene → assets → pose → program → fit → replay → edit → simulate → render → refine`。`scene` 执行 GPT 的 `plan_scene`，`program` 执行 `author_source`。`replay` 和 `render` 各自包含 GPT 复查与有限次修复。`--stop-after track` 可单独检查视觉观测。支持 `--start-at / --stop-after / --resume`。从中间阶段开始时，检查上游版本和文件完整性。缺少输入、未支持操作、运行失败各自保存原因，单例失败不覆盖其他结果。
-- 编排进程用 `.venv` 并持有 GPT 客户端。沿用 [runtime.run_worker](code2image/runtime.py) 分离 `.venv-qwen-image`、`.venv-sam3-gpu`、`.venv-sam3d`、`.venv-genesis`、`.venv-sglang`。按源片并行预处理，按编辑并行仿真。重用同阶段模型，在 H3 前释放前序 GPU 进程。八卡默认共享一个 H3 服务，沿用现有脚本配置，显式传递可见卡号。支持连接已有服务。
+- 编排进程用 `.venv` 并持有 GPT 客户端。沿用 [runtime.run_worker](code2image/runtime.py) 分离 `.venv-qwen-image`、`.venv-sam3-gpu`、`.venv-sam3d`、`.venv-genesis`、`.venv-sglang`。按源片并行预处理，按编辑并行仿真。重用同阶段模型，在 H3 前释放前序 GPU 进程。八卡默认共享一个 H3 服务，沿用现有脚本配置，显式传递可见卡号。只有 M6 支持连接已有服务。
 - 测试放入 `tests/test_phycove_video_edit_*.py`，匹配当前 `.gitignore` 白名单。用小型合成场景、假模型及假服务覆盖真值隔离、缓存失效、时间换算、坐标变换、遮挡重识别、空补丁、非法编辑、定时删除和双参考顺序。GPU 集成测试单独标记，报告实际运行过和未运行的检查。
 
 再用可记录请求的假 GPT 验证以下路径。

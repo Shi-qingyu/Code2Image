@@ -18,6 +18,14 @@ def _ffmpeg(*args):
     return result.stdout
 
 
+def remove_audio(path: Path) -> None:
+    """Drop the H3 transport's silent AAC stream without re-encoding video."""
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        video = Path(tmp) / "video.mp4"
+        _ffmpeg("-i", path, "-map", "0:v:0", "-c:v", "copy", "-an", "-movflags", "+faststart", video)
+        video.replace(path)
+
+
 def check_clip(path: Path, *, generated=False) -> dict:
     """Count decoded frames without transferring full-resolution pixels to Python."""
     # framecrc emits stream metadata and one timestamp per decoded frame.

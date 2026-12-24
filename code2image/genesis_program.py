@@ -18,6 +18,21 @@ MATERIALS = {
     "gs.materials.MPM.Liquid": "liquid",
 }
 
+# Units and supported parameters shared by the fitter and the edit compiler.
+MATERIAL_FIELDS = {
+    "mass": ("kg", 1e-9, 1e9), "density": ("kg/m^3", 1e-5, 1e6),
+    "friction": ("1", .01, 5), "restitution": ("1", 0, 1),
+    "young": ("Pa", 1, 1e12), "poisson": ("1", 0, .49),
+    "yield_stress": ("Pa", 1e-6, 1e10), "friction_angle": ("deg", 0, 89),
+    "kinematic_viscosity": ("m^2/s", 0, 1e3),
+}
+_MPM = ("density", "young", "poisson")
+ACTIVE_FIELDS = {
+    "rigid": ("mass", "density", "friction", "restitution"),
+    "elastic": _MPM, "plastic": (*_MPM, "yield_stress"),
+    "sand": (*_MPM, "friction_angle"), "liquid": (*_MPM, "kinematic_viscosity"),
+}
+
 INSTRUCTIONS = """You are writing a Python physics program for Genesis. Return only calls
 in this exact subset, no imports, variable definitions, comments, prose or Markdown.
 The host provides gs, body, gravity, at, on_contact. Use positional IDs and material
@@ -31,13 +46,14 @@ body('ball', gs.materials.Rigid, mass=0.62, friction=0.55, restitution=0.77, vel
 body('jelly', gs.materials.MPM.Elastic, density=990, young=12000, poisson=0.28)
 body('clay', gs.materials.MPM.ElastoPlastic, density=1200, young=20000, poisson=0.3, yield_stress=500)
 body('pile', gs.materials.MPM.Sand, density=1450, friction_angle=35)
-body('water', gs.materials.MPM.Liquid, density=1000, young=16000, poisson=0.25)
+body('water', gs.materials.MPM.Liquid, density=1000, young=16000, poisson=0.25, kinematic_viscosity=1e-6)
 
 Those are illustrative calls, only include objects present in the scene. Honor dynamic.
 Fixed bodies use gs.materials.Rigid with fixed=True. All other bodies have fixed=False
 by default. Rigid density in kg/m^3 or explicit mass in kg, friction 0.01..5,
 restitution 0..1. MPM uses density, never mass, Young's modulus in Pa, Poisson ratio
-from 0 to 0.49. Use modest elastic moduli for soft materials. Keep hard objects rigid.
+from 0 to 0.49. Liquid kinematic_viscosity is in m^2/s. Use modest elastic moduli for soft materials.
+Keep hard objects rigid.
 Apply the initial linear (m/s) and angular (rad/s) velocities through body keywords.
 
 Optional one-shot events (use only for explicit interventions):
@@ -121,12 +137,12 @@ def _body(node, obj):
         raise ValueError("a fixed support cannot have velocity")
     result = dict(solver=solver, material=material, fixed=fixed, mass=mass,
                   velocity=velocity, angular_velocity=angular)
-    for field, default, low, high in (
-        ("density", 1000, 1e-5, 1e6), ("friction", 0.5, 0.01, 5),
-        ("restitution", 0, 0, 1), ("young", 20000, 1, 1e12), ("poisson", 0.25, 0, 0.49),
-        ("yield_stress", 500, 1e-6, 1e10), ("friction_angle", 35, 0, 89),
-    ):
-        result[field] = number(props.pop(field, default), field, low, high)
+    defaults = dict(density=1000, friction=.5, restitution=0, young=20000, poisson=.25,
+                    yield_stress=500, friction_angle=35)
+    if material == "liquid":
+        defaults["kinematic_viscosity"] = 1e-6
+    for field, default in defaults.items():
+        result[field] = number(props.pop(field, default), field, *MATERIAL_FIELDS[field][1:])
     if props:
         raise ValueError(f"unknown body properties: {list(props)}")
     return result

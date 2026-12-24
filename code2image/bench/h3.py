@@ -26,10 +26,16 @@ IMAGE_PREFIX = (
 
 def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
             reference: Path | None = None, *, image_reference: Path | None = None,
-            source_reference: Path | None = None, reference_prefix: str | None = None) -> dict:
+            source_reference: Path | None = None, reference_prefix: str | None = None,
+            draft_init: dict | None = None) -> dict:
     """Build a request without requiring reference files to exist during a dry run."""
     if not 4 <= seconds <= 15 or steps < 1:
         raise ValueError("H3 requires 4–15 seconds and a positive step count")
+    if draft_init is not None:
+        if (reference is None or source_reference is not None or image_reference is not None
+                or reference_prefix != "" or steps < 2 or not 0 < draft_init["strength"] < 1):
+            raise ValueError("Draft initialization requires one appearance reference, an explicit "
+                             "prompt, at least two steps and strength in (0, 1)")
     conditions = []
     prefix = ""
     if image_reference is not None:
@@ -47,7 +53,7 @@ def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
         prefix += reference_prefix
         conditions.append({"type": "video", "role": "reference",
                            "uri": reference.resolve().as_uri()})
-    return {
+    body = {
         "model": model, "prompt": prefix + caption, "seed": seed,
         "task": "ref2va" if conditions else "t2va", "conditions": conditions,
         "seconds": seconds,
@@ -55,15 +61,20 @@ def payload(model: str, caption: str, seed: int, seconds: int, steps: int,
         "num_outputs_per_prompt": 1, "num_inference_steps": steps,
         "flow_shift": 12.0, "audio_flow_shift": 3.0,
     }
+    if draft_init is not None:
+        body["diffusers_kwargs"] = {"code2video_draft_init": draft_init}
+    return body
 
 
 def generate(base_url: str, model: str, caption: str, seed: int, seconds: int,
              steps: int, output: Path, *, reference: Path | None = None,
              image_reference: Path | None = None, source_reference: Path | None = None,
-             reference_prefix: str | None = None, timeout: float = 3600) -> None:
+             reference_prefix: str | None = None, draft_init: dict | None = None,
+             timeout: float = 3600) -> None:
     """Submit one job, wait for completion and fetch the MP4 on a shared filesystem."""
     body = payload(model, caption, seed, seconds, steps, reference, image_reference=image_reference,
-                   source_reference=source_reference, reference_prefix=reference_prefix)
+                   source_reference=source_reference, reference_prefix=reference_prefix,
+                   draft_init=draft_init)
     for path in (image_reference, source_reference, reference):
         if path is not None and not path.is_file():
             raise FileNotFoundError(path)

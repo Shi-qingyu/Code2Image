@@ -22,6 +22,13 @@
 # GPU 第一次先跑一条双视频编辑
 bash scripts/run_phycove_render_8gpu.sh --case ball_box_rebound/edit_remove_football_at_2s
 
+# 使用已有 M5 草稿，在 H3 生成后只拼接 Source、Target 和 Output 三栏
+bash scripts/run_phycove_render_8gpu.sh --data data/PhyCoVE \
+  --draft-root outputs/code2video_editing/pilot/predicted/simulation/drafts \
+  --out outputs/phycove_external --arms dual --triptych \
+  --case ball_box_rebound/edit_fast_initial_velocity \
+  --case ball_box_rebound/edit_remove_football_at_2s
+
 # 六条样例，每条各跑三组。已有且请求匹配的结果会复用
 bash scripts/run_phycove_render_8gpu.sh --arms source draft_text dual
 

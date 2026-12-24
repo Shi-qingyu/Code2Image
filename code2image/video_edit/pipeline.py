@@ -10,7 +10,8 @@ from .. import runtime
 from . import evidence, gpt_tasks, planning
 from .cache import Stage, digest, read, signature
 
-STAGES = ("prepare", "observe", "track", "scene")
+STAGES = ("prepare", "observe", "track", "scene", "assets", "pose", "program", "fit",
+          "replay", "edit", "simulate", "render", "refine")
 HERE = Path(__file__).parent
 
 
@@ -47,6 +48,8 @@ class Pipeline:
         self.frames = [self.source / "frames" / f"{i:05d}.png" for i in range(96)]
         self.failed = False
         self.dirty = False
+        self.invalid_intents = set()
+        self.published = []
 
     def _stage(self, name, inputs, config, outputs, case=None):
         folder = self.source if case is None else self.root / "cases" / case.name
@@ -96,6 +99,9 @@ class Pipeline:
         if args.stop_after == "track":
             return
         self.scene()
+        if args.stop_after != "scene":
+            from .downstream import VideoStages
+            VideoStages(self).run()
 
     def observe(self, review=None):
         args = self.args
@@ -149,6 +155,7 @@ class Pipeline:
                                                                self.inventory, case.instruction)
                             runtime.write_json(out / "intent.json", intent)
                     except (OSError, ValueError, KeyError):
+                        self.invalid_intents.add(case.name)
                         self.failed = True
         self.observed = dict(observe=obs.key, inventory=signature(self.inventory))
 

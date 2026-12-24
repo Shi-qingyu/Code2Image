@@ -2,6 +2,7 @@ import io
 import json
 from pathlib import Path
 
+import imageio_ffmpeg
 import numpy as np
 import pytest
 
@@ -141,6 +142,67 @@ def test_external_draft_rejects_leakage_and_accepts_nonrigid(tmp_path):
     case = run.prepare(args, edit)
     assert case["provenance"] == {"mode": "external"}
     assert case["draft"] == str(dest)
+
+
+def test_triptych_preserves_timing_order_and_raw_h3_tail(tmp_path):
+    setup_case(tmp_path)
+    argv = ["--data", str(tmp_path), "--out", str(tmp_path / "results"),
+            "--case", "rebound/remove", "--draft-root", str(tmp_path / "drafts"),
+            "--baseline", str(tmp_path / "baseline"), "--triptych"]
+    args = run.options(["compare", *argv])
+    assert run.options(["run", *argv]).triptych
+    edit, = run.select(args)
+    draft_path = args.draft_root / "rebound/remove.mp4"
+    draft_path.parent.mkdir(parents=True)
+    with video_writer(draft_path, 160, 90, 24) as write:
+        for _ in range(96):
+            write(np.full((90, 160, 3), 180, np.uint8))
+    case = run.prepare(args, edit)
+    output = run.video_path(args, case, "dual")
+    output.parent.mkdir(parents=True)
+    baseline = args.baseline / case["case"] / "edited.mp4"
+    baseline.parent.mkdir(parents=True)
+    baseline.write_bytes(draft_path.read_bytes())
+    for path, count, channel in [(tmp_path / "target.mp4", 96, 0), (output, 107, 2)]:
+        with video_writer(path, 160, 90, 24) as write:
+            for i in range(count):
+                frame = np.zeros((90, 160, 3), np.uint8)
+                frame[..., channel] = 60 if i < 48 else 240
+                write(frame)
+    before = run.digest(output)
+    run.main(["compare", *argv])
+    assert run.digest(output) == before
+    video = args.out / "cases/rebound/remove/comparison_dual_s42.mp4"
+    reader = imageio_ffmpeg.read_frames(str(video))
+    meta = next(reader)
+    width, height = meta["size"]
+    assert meta["fps"] == 24
+    for count, data in enumerate(reader, 1):
+        if count in (48, 49, 96):
+            pixels = np.frombuffer(data, np.uint8).reshape(height, width, 3)
+            centers = pixels[height // 2, [width // 6, width // 2, 5 * width // 6]]
+            intensity = 60 if count == 48 else 240
+            np.testing.assert_allclose(centers, [[80]*3, [intensity, 0, 0], [0, 0, intensity]], atol=5)
+    assert count == 96
+
+
+def test_default_comparison_keeps_draft_and_optional_baseline(tmp_path, monkeypatch):
+    args = setup_case(tmp_path)
+    args.arms = ["dual"]
+    args.baseline = tmp_path / "baseline"
+    edit, = run.select(args)
+    case = run.prepare(args, edit)
+    baseline = args.baseline / case["case"] / "edited.mp4"
+    output = run.video_path(args, case, "dual")
+    for path in (baseline, output, tmp_path / "target.mp4"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((tmp_path / "source.mp4").read_bytes())
+    rows = []
+    monkeypatch.setattr(run.phycove_media, "compare", lambda panels, dest: rows.append(panels))
+    run.compare(args, edit, case)
+    assert rows == [[("Source", Path(case["source"])), ("Oracle draft", Path(case["draft"])),
+                     ("H3 source (existing)", baseline), ("H3 + Qwen (dual)", output),
+                     ("Target (evaluation only)", tmp_path / "target.mp4")]]
 
 
 def test_misaligned_transforms(tmp_path):

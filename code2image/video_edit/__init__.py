@@ -1,1 +1,1 @@
-"""Source observations, identity tracking and physical scene planning for video edits."""
+"""PhyCoVE reconstruction, inverse physics, edited 3DGS drafts and H3 refinement."""
