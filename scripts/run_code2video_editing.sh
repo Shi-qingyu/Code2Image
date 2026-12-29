@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PhyCoVE M1-M7. Refine from a noised draft by default. --noise-mode none runs M6.
+# Keyframe reconstruction and one simulation per edit. --workflow fitted restores M1-M7.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 python_bin="${PYTHON:-.venv/bin/python}"
@@ -16,4 +16,4 @@ if ! "$python_bin" -c 'import ctypes; ctypes.CDLL("libGL.so.1")' 2>/dev/null; th
         break
     done
 fi
-exec "$python_bin" -u -m code2image.video_edit run --stop-after refine "$@"
+exec "$python_bin" -u -m code2image.video_edit run --workflow direct --stop-after refine "$@"

@@ -86,7 +86,8 @@ class DraftInitStage(PipelineStage):
         state_key = constants.MINIMAX_H3_DENOISE_STATE_EXTRA_KEY
         grid_key = constants.MINIMAX_H3_SIGMAS_EXTRA_KEY
         state, grids, k = initialize(batch.extra[state_key], batch.extra[grid_key],
-                                     batch.extra.pop(DRAFT), spec["strength"])
+                                     batch.extra.pop(DRAFT), spec["strength"],
+                                     schedule=spec.get("schedule", "nearest"))
         batch.extra[state_key], batch.extra[grid_key] = state, grids
         MiniMaxH3LatentPreparationStage._publish_native_latent_state(batch)
         MiniMaxH3TimestepPreparationStage._publish_native_timestep_state(batch)

@@ -2,3 +2,9 @@
 torch>=2.8,<3
 genesis-world==0.3.14
 numpy>=1.26.4
+# CPU worker for source-composited rigid drafts
+mujoco>=3.3,<5
+scipy>=1.11
+opencv-python>=4.8
+imageio-ffmpeg>=0.6
+pillow>=10

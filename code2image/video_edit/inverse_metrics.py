@@ -178,9 +178,11 @@ def evaluate(source, scene, folder, events, *, max_contact_error=2, max_center_e
                 else:
                     train.append((row["confidence"], error, 1 - iou))
 
-    if not train:
+    # A stationary vessel can be measured while all its moving contents
+    # are transparent. Keep that trial diagnostic-only, with no invented
+    # trajectory or perfect error score for the hidden volume.
+    if not train and not all(o.get("reconstruction", {}).get("proxy") == "cavity" for o in moving):
         raise ValueError("No visible dynamic-body evidence for fitting")
-    weights, centers, boxes = np.asarray(train).T
     by_object = {name: dict(visible=len(values), coverage=len(values) / scene["frames"],
                             median_center_error=float(np.median(values)) if values else None)
                  for name, values in errors.items()}
@@ -195,12 +197,17 @@ def evaluate(source, scene, folder, events, *, max_contact_error=2, max_center_e
         failures.append(f"contact pair, order or timing mismatch (tolerance {max_contact_error:g} frames)")
     if events.get("unfired"):
         failures.append("unfired source events")
-    loss = dict(center=float(np.average(centers, weights=weights)),
-                box=float(np.average(boxes, weights=weights)), contact=contact["loss"],
+    loss = dict(center=0., box=0., contact=contact["loss"],
                 support=float(np.mean(supports)) if supports else 0.)
+    if train:
+        weights, centers, boxes = np.asarray(train).T
+        loss.update(center=float(np.average(centers, weights=weights)),
+                    box=float(np.average(boxes, weights=weights)))
+    else:
+        failures.append("No visible dynamic-body evidence for fitting")
     first = next((x["frame"] for x in residuals if x["center_error"] > max_center_error), None)
     return dict(passed=not failures, failures=failures, by_object=by_object, contacts=contact, terms=loss,
-                median_center_error=float(np.median([x["center_error"] for x in residuals])),
+                median_center_error=float(np.median([x["center_error"] for x in residuals])) if residuals else None,
                 mask_iou=float(np.mean(masks)) if masks else None,
                 held_out_center_error=float(np.mean(held_out)) if held_out else None,
                 first_center_failure=first,

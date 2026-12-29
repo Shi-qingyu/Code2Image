@@ -1,10 +1,12 @@
 """Bidirectional instance tracking from anonymous frames and visual observations."""
 
 from dataclasses import dataclass
+from io import BytesIO
 import json
 from pathlib import Path
 import re
 import sys
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import Image
@@ -361,7 +363,67 @@ def _intervals(frames, anchors, first):
     return intervals
 
 
-def track(frames: list[Path], inventory: dict, out: Path, segment) -> dict:
+def _reuse(previous, names, visible, size, out):
+    """Reuse a complete prior pass only if its masks do not compete with new IDs."""
+    expected = {(name, i) for name in names for i in range(len(visible))}
+    out.mkdir(parents=True, exist_ok=True)
+    # Do not leave stale PNGs in the full-pass output if a later frame conflicts.
+    with TemporaryDirectory(dir=out) as tmp:
+        stage = Path(tmp)
+        for name in names:
+            (stage / "masks" / name).mkdir(parents=True)
+        try:
+            prior = json.loads((previous / "tracks.json").read_text())
+            if (prior["schema_version"] != 1 or not isinstance(prior["failures"], list)
+                    or not prior["seed_frames"].keys() <= names
+                    or not prior["anchor_frames"].keys() <= names):
+                return None
+            for row in prior["tracks"]:
+                name, i = row["id"], row["frame_index"]
+                expected.remove((name, i))
+                if type(i) is not int or not 0 <= row["confidence"] <= 1:
+                    return None
+                if row["status"] != "visible":
+                    if (row["mask_path"] is not None
+                            or row["status"] not in ("unknown", "out_of_view", "occluded")):
+                        return None
+                    continue
+                path = f"masks/{name}/{i:05d}.png"
+                box = np.asarray(row["bbox_px"])
+                if (row["mask_path"] != path or box.shape != (4,) or len(row["center_px"]) != 2
+                        or np.any(box[:2] < 0) or np.any(box[2:] > size) or np.any(box[2:] <= box[:2])):
+                    return None
+                data = (previous / path).read_bytes()
+                with Image.open(BytesIO(data)) as im:
+                    if im.size != size or im.mode != "L" or im.format != "PNG":
+                        return None
+                    # Most pairs are spatially disjoint. Only decode the old
+                    # pixels when they could claim the same physical mask.
+                    candidates = [m for m, _ in visible[i].values() if _iou(m.box, box) > 0]
+                    if candidates:
+                        pixels = np.asarray(im)
+                        area = np.count_nonzero(pixels)
+                        for m in candidates:
+                            x, y, r, b = m.box
+                            overlap = np.count_nonzero(pixels[y:b, x:r][m.pixels])
+                            if overlap > .6 * (area + m.area - overlap):
+                                return None
+                    else:
+                        im.verify()
+                (stage / path).write_bytes(data)
+        except OSError as exc:
+            if exc.errno is not None and not isinstance(exc, FileNotFoundError):
+                raise  # A write failure or a storage outage cannot be fixed by re-tracking.
+            return None
+        except (ValueError, KeyError, TypeError, AttributeError, SyntaxError):
+            return None
+        if expected:
+            return None
+        (stage / "masks").rename(out / "masks")
+    return prior
+
+
+def track(frames: list[Path], inventory: dict, out: Path, segment, *, previous=None, added_ids=()) -> dict:
     """segment(index, RGB image, boxes) returns masks or (mask, IoU estimate) pairs.
 
     Each ID propagates both ways from its strongest observations. Use a fresh
@@ -373,6 +435,14 @@ def track(frames: list[Path], inventory: dict, out: Path, segment) -> dict:
         size = first.size
         reference = np.array(first.convert("RGB"), dtype=np.int16)
     prompts, first = _prompts(inventory, len(frames), size)
+    order = {name: index for index, name in enumerate(prompts)}
+    added = set(added_ids)
+    # Incoming color signatures influence *every* candidate in _assign.
+    # Preserve the joint pass if any object enters after the first frame.
+    incremental = previous is not None and bool(added) and added < prompts.keys() and not any(first.values())
+    if incremental:
+        prompts = {name: hints for name, hints in prompts.items() if name in added}
+        first = {name: first[name] for name in prompts}
     visible = [{} for _ in frames]
     failures = []
     seeds, anchors = _seeds(frames, size, segment, prompts, visible, failures, reference)
@@ -436,6 +506,13 @@ def track(frames: list[Path], inventory: dict, out: Path, segment) -> dict:
             missing[name, i] = "unknown"
             failures.append(dict(id=name, frame_index=i, reason="ambiguous mask at entry"))
 
+    prior = None
+    if incremental:
+        prior = _reuse(Path(previous), order.keys() - added, visible, size, out)
+        if prior is None:
+            print("[SAM 3] prior tracks incomplete or masks compete, tracking all IDs", flush=True)
+            return track(frames, inventory, out, segment)
+        print(f"[SAM 3] reused {len(order) - len(added)} tracks, added {len(added)}", flush=True)
     rows = []
     for name in prompts:
         observed = [i for i, group in enumerate(visible) if name in group]
@@ -460,17 +537,23 @@ def track(frames: list[Path], inventory: dict, out: Path, segment) -> dict:
                            bbox_px=mask.box.tolist(), center_px=mask.center.tolist(),
                            mask_path=path.relative_to(out).as_posix())
             rows.append(row)
-    rows.sort(key=lambda row: row["frame_index"])
+    anchor_frames = {name: sorted(items) for name, items in anchors.items()}
+    seed_frames = {name: i for name, (i, _) in seeds.items()}
+    if prior is not None:
+        rows.extend(prior["tracks"])
+        failures = prior["failures"] + failures
+        anchor_frames = prior["anchor_frames"] | anchor_frames
+        seed_frames = prior["seed_frames"] | seed_frames
+    rows.sort(key=lambda row: (row["frame_index"], order[row["id"]]))
     return dict(schema_version=1, tracks=rows, failures=failures,
-                anchor_frames={name: sorted(items) for name, items in anchors.items()},
-                seed_frames={name: i for name, (i, _) in seeds.items()})
+                anchor_frames=anchor_frames, seed_frames=seed_frames)
 
 
 class _SAM3:
     """One model per worker. A re-detection on the same frame reuses its features."""
 
-    def __init__(self, model, device):
-        self.processor, self.tracker, self.device = segmentation.load_tracker(model, device)
+    def __init__(self, model):
+        self.processor, self.tracker, self.device = model
         self.index = None
 
     def __call__(self, i, frame, boxes):
@@ -489,15 +572,21 @@ class _SAM3:
         return zip(masks[:, 0].numpy(), result.iou_scores.flatten().tolist(), strict=True)
 
 
-def run(job):
+def load_model(job):
+    return segmentation.load_tracker(job["model"], job["device"])
+
+
+def run(job, model=None):
     import torch
 
     torch.set_num_threads(2)
     torch.manual_seed(job["seed"])
     out = Path(job["out"])
     with torch.inference_mode():
-        segment = _SAM3(job["model"], job["device"])
-        tracks = track([Path(p) for p in job["frames"]], job["inventory"], out, segment)
+        # Embeddings are clip-specific. Keep only the processor and network resident.
+        segment = _SAM3(load_model(job) if model is None else model)
+        tracks = track([Path(p) for p in job["frames"]], job["inventory"], out, segment,
+                       previous=job.get("previous"), added_ids=job.get("added_ids", ()))
         write_json(out / "tracks.json", tracks)
 
 

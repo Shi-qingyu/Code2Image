@@ -319,7 +319,7 @@ as id for a NEW object entering the view. Never reuse an ID. Do not omit any box
     return result
 
 
-def run(job):
+def run(job, loaded=None):
     """Run fresh conversations on one Qwen instance, sharing source evidence only."""
     out = Path(job["out"])
     indices = sorted(set(map(_frame, job["indices"])))
@@ -328,7 +328,8 @@ def run(job):
     for name in job["instructions"]:
         if not re.fullmatch(r"i[0-9]+", name):
             raise ValueError("Expected anonymous instruction handles i0, i1, ...")
-    loaded = vlm_worker.load_local(job["model"])
+    if loaded is None:
+        loaded = vlm_worker.load_local(job["model"])
     review = job.get("review") or {}
     inventory = job.get("inventory")
     if inventory is None:

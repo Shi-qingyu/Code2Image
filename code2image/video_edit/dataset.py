@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import re
 
+from .cache import digest, signature
+
 
 PILOT = ("ball_box_rebound/edit_fast_initial_velocity",
          "ball_box_rebound/edit_remove_football_at_2s")
@@ -26,6 +28,15 @@ def _identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
         raise ValueError(f"Unsafe PhyCoVE identifier: {value!r}")
     return value
+
+
+def custom(source: Path, instructions: list[str]) -> list[Case]:
+    """Stable, anonymous case paths even when the order of instructions changes."""
+    texts = [s.strip() for s in instructions]
+    if not all(texts) or not texts or len(set(texts)) != len(texts):
+        raise ValueError("Provide distinct, nonempty instructions")
+    scene = "clip_" + digest(source)[:16]
+    return [Case(scene, "edit_" + signature(text)[:16], source, text) for text in texts]
 
 
 def select(data: Path, split: str, names=None) -> tuple[list[Case], dict]:

@@ -1,4 +1,4 @@
-"""Decode checks and time-aligned comparison rows for PhyCoVE."""
+"""Decode checks and time-aligned comparison grids for PhyCoVE."""
 
 from pathlib import Path
 import subprocess
@@ -47,24 +47,30 @@ def check_clip(path: Path, *, generated=False) -> dict:
     return dict(frames=frames, fps=24, size=[width, height], seconds=frames / 24)
 
 
-def compare(panels: list[tuple[str, Path]], output: Path) -> None:
-    """Stack the first four seconds of each panel without retiming or cropping."""
+def compare(panels: list[tuple[str, Path]], output: Path, *, columns: int | None = None) -> None:
+    """Stack the first four seconds in row-major order, with a title above each panel."""
     count = len(panels)
     labels = [" ".join(label.split()) for label, _ in panels]
-    if not 2 <= count <= 5 or not all(labels) or len(set(labels)) != count:
-        raise ValueError("Expected 2–5 panels with distinct nonempty labels")
+    valid_labels = all(labels) and len(set(labels)) == count
+    if columns is None:
+        if not 2 <= count <= 5 or not valid_labels:
+            raise ValueError("Expected 2–5 panels with distinct nonempty labels")
+        columns = count
+    elif columns != 3 or count not in (3, 6, 9) or not valid_labels:
+        raise ValueError("Expected 3 columns and 3, 6 or 9 panels with distinct nonempty labels")
     if any(path.resolve() == output.resolve() for _, path in panels):
         raise ValueError("Comparison output cannot replace a panel")
     width, height = 448, 252
-    header = Image.new("RGB", (count * width, 38), "#101827")
-    draw = ImageDraw.Draw(header)
+    headers = [Image.new("RGB", (columns * width, 38), "#101827") for _ in range(count // columns)]
     inputs, filters = [], []
     for i, (label, (_, path)) in enumerate(zip(labels, panels)):
+        row, column = divmod(i, columns)
+        draw = ImageDraw.Draw(headers[row])
         font = ImageFont.load_default(size=19)
         length = draw.textlength(label, font=font)
         if length > width - 20:
             font = ImageFont.load_default(size=max(1, int(19 * (width - 20) / length)))
-        draw.text((i * width + width // 2, 19), label, anchor="mm", font=font, fill="#f8fafc")
+        draw.text((column * width + width // 2, 19), label, anchor="mm", font=font, fill="#f8fafc")
         inputs.extend(["-threads", "2", "-i", path])
         filters.append(
             f"[{i}:v:0]setpts=PTS-STARTPTS,fps=24,"
@@ -72,15 +78,20 @@ def compare(panels: list[tuple[str, Path]], output: Path) -> None:
             f"h='2*trunc(min({height},{width}/dar)/2)',setsar=1,format=yuv420p,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2[p{i}]"
         )
-    row = "".join(f"[p{i}]" for i in range(count))
-    filters.extend([f"{row}hstack=inputs={count}:shortest=1[row]",
-                    f"[{count}:v:0]format=yuv420p,setsar=1[header]",
-                    "[header][row]vstack=inputs=2:shortest=1[out]"])
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as tmp:
-        title, video = Path(tmp) / "header.png", Path(tmp) / "comparison.mp4"
-        header.save(title)
-        result = _ffmpeg(*inputs, "-loop", "1", "-framerate", "24", "-i", title,
+        video = Path(tmp) / "comparison.mp4"
+        stack = ""
+        for row, header in enumerate(headers):
+            title = Path(tmp) / f"header{row}.png"
+            header.save(title)
+            inputs.extend(["-loop", "1", "-framerate", "24", "-i", title])
+            cells = "".join(f"[p{row * columns + col}]" for col in range(columns))
+            filters.append(f"{cells}hstack=inputs={columns}:shortest=1[row{row}]")
+            filters.append(f"[{count + row}:v:0]format=yuv420p,setsar=1[header{row}]")
+            stack += f"[header{row}][row{row}]"
+        filters.append(f"{stack}vstack=inputs={2 * len(headers)}:shortest=1[out]")
+        result = _ffmpeg(*inputs,
                          "-filter_complex_threads", "2", "-filter_complex", ";".join(filters),
                          "-map", "[out]", "-an", "-frames:v", "96", "-c:v", "libx264",
                          "-threads", "2", "-crf", "17", "-pix_fmt", "yuv420p",

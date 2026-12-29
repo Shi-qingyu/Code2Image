@@ -194,6 +194,8 @@ def _estimate_object(source, scene, obj, rows, objects):
     rot_conf = np.zeros(count)
     if obj["shape"] == "plane":
         return positions, rotations, observed, confidence, rot_conf, dict(proxy="plane")
+    if "fill" in obj and not observed.any():
+        return positions, rotations, observed, confidence, rot_conf, dict(proxy="cavity", coverage=0.)
     points = _geometry(obj)
     sphere = obj["shape"] == "sphere"
     deformable = obj.get("simulation_material") in ("elastic", "plastic", "liquid", "sand")
@@ -268,13 +270,32 @@ def estimate(job):
         pos, rot, obs, conf, spin, summary = _estimate_object(source, scene, obj, tracks[k], objects)
         metrics[k] = summary
         measurements.append((pos, rot, obs, conf, spin))
-        obj["position"], obj["rotation"] = pos[0].tolist(), rot[0].tolist()
-        obj["depth"] = float(np.linalg.norm(pos[0] - np.array(scene["camera_position"])))
     poses = {k: np.stack(values, axis=1) for k, values in zip(
         ("positions", "rotations", "observed", "confidence", "rotation_confidence"),
         zip(*measurements))}
+    # A vessel's SAM anchor can be well after frame zero. Initialize its fill
+    # inside the actual initial cavity, even if surface pixels first appear later.
+    for j, obj in enumerate(objects.values()):
+        if "fill" not in obj:
+            continue
+        parent = obj["fill"]["container"]
+        v = ids.index(parent)
+        local = np.asarray(obj["position"]) - objects[parent]["position"]
+        center = poses["positions"][:, v] + poses["rotations"][:, v] @ local
+        if poses["observed"][:, j].any():
+            poses["positions"][:, j] += center[0] - poses["positions"][0, j]
+            poses["rotations"][0, j] = poses["rotations"][0, v]
+        else:
+            # Only the visual preview follows the vessel. The solver receives
+            # frame zero and a free material body with no measured trajectory.
+            poses["positions"][:, j] = center
+            poses["rotations"][:, j] = poses["rotations"][:, v]
     if not all(np.isfinite(v).all() for v in poses.values()):
         raise ValueError("Non-finite pose measurements")
+    for j, obj in enumerate(objects.values()):
+        pos = poses["positions"][0, j]
+        obj.update(position=pos.tolist(), rotation=poses["rotations"][0, j].tolist(),
+                   depth=float(np.linalg.norm(pos - scene["camera_position"])))
     folder = out / "visual_replay" / "motion"
     folder.mkdir(parents=True, exist_ok=True)
     for t in range(scene["frames"]):

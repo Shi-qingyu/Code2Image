@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "edits": [
+    {
+      "op": "add", "frame_index": 0, "object_id": "water",
+      "geometry": {"shape": "cylinder", "size_m": [0.16, 0.16, 0.24]},
+      "position": [-0.64, 0, 0.42], "color": [0.13, 0.50, 0.81],
+      "material": "liquid", "density": 1000, "young": 180000, "poisson": 0.30,
+      "kinematic_viscosity": 0.000001
+    },
+    {
+      "op": "add", "frame_index": 0, "object_id": "rubber",
+      "geometry": {
+        "shape": "compound", "rotation_deg": [0, 18, 0],
+        "parts": [
+          {"shape": "box", "size": [0.08, 0.12, 0.20], "offset": [0, 0, -0.03]},
+          {"shape": "sphere", "size": [0.14, 0.14, 0.14], "offset": [0, 0, 0.08]},
+          {"shape": "capsule", "size": [0.08, 0.08, 0.22], "offset": [0, 0, -0.11],
+           "rotation_deg": [0, 90, 0]}
+        ]
+      },
+      "position": [-0.22, 0, 0.39], "color": [0.90, 0.25, 0.14],
+      "material": "elastic", "density": 950, "young": 46000, "poisson": 0.25
+    },
+    {
+      "op": "add", "frame_index": 0, "object_id": "clay",
+      "geometry": {"shape": "ellipsoid", "size_m": [0.18, 0.18, 0.23], "rotation_deg": [0, -24, 0]},
+      "position": [0.22, 0, 0.36], "color": [0.12, 0.77, 0.30],
+      "material": "plastic", "density": 1040, "young": 54000, "poisson": 0.20,
+      "yield_stress": 1200
+    },
+    {
+      "op": "add", "frame_index": 0, "object_id": "pile",
+      "geometry": {
+        "shape": "compound",
+        "parts": [
+          {"shape": "box", "size": [0.17, 0.17, 0.15], "offset": [0, 0, -0.05]},
+          {"shape": "cylinder", "size": [0.12, 0.12, 0.12], "offset": [0, 0, 0.065]}
+        ]
+      },
+      "position": [0.64, 0, 0.34], "color": [0.93, 0.63, 0.17],
+      "material": "sand", "density": 1200, "young": 55000, "poisson": 0.22,
+      "friction_angle": 32
+    },
+    {
+      "op": "set", "frame_index": 0, "object_id": "water",
+      "property": "initial_velocity", "value": [0.10, 0, 0]
+    },
+    {
+      "op": "set", "frame_index": 0, "object_id": "rubber",
+      "property": "initial_angular_velocity", "value": [0, 1, 0]
+    }
+  ]
+}

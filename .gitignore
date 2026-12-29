@@ -5,6 +5,7 @@
 .venv-sam3d/
 .venv-qwen-image/
 .venv-genesis/
+.venv-physcoder/
 .venv-sglang/
 .venv-codingdino/
 .codingdino-web/

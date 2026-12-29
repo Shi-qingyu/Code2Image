@@ -22,18 +22,21 @@ bash scripts/score_h3_phycove.sh \
 
 [固定清单](../examples/phycove_bottom53.csv) 来自原 H3 评测。532 个 EA 和 PC 都有效的案例按两项均分升序排列，取前 53 个，含 48 个仿真样例和 5 个实拍样例。清单自带原始分数，在 GPU 节点上不依赖此前的 H3 输出目录。
 
-按[编辑流程指南](code2video_editing_m2_m5.md) 准备模型环境，设置 `CODEX_API` 或 `OPENAI_API_KEY`。生成阶段会向 GPT 服务发送关键帧、指令和审核材料，可能产生费用。默认使用 `gpt-6.3-astra`，可用 `GPT_MODEL` 和 `OPENAI_BASE_URL` 指定已有部署。
+按[编辑流程指南](code2video_editing_m2_m5.md) 准备模型环境，设置 `CODEX_API` 或 `OPENAI_API_KEY`。生成阶段会向 GPT 服务发送关键帧、物理程序和指令，可能产生费用。默认使用 `gpt-6.3-astra`，可用 `GPT_MODEL` 和 `OPENAI_BASE_URL` 指定已有部署。
 
 ```bash
 bash scripts/run_phycove_bottom53.sh --dry-run
+bash scripts/run_phycove_bottom53.sh --asset-mode compound --dry-run
 bash scripts/run_phycove_bottom53.sh
 # 仅重试上一轮已登记成片的评分
 bash scripts/run_phycove_bottom53.sh --score-only
 ```
 
-脚本默认使用 `CUDA_VISIBLE_DEVICES` 指定的卡，未设置时用 0–7 号卡。观察阶段 Qwen 默认使用前两张卡。按子集运行 M1–M5 和 M7，保留重放和编辑审核。H3 退出后使用本地 Qwen 和 CF_proxy 评分。生成中断时重跑原命令即可复用匹配的缓存。可用 `--out` 指定独立实验目录，复跑时保持一致。
+脚本默认使用 `CUDA_VISIBLE_DEVICES` 指定的卡，未设置时用 0–7 号卡。观察阶段 Qwen 默认使用前两张卡。默认走[关键帧初态推断](code2video_editing_m2_m5.md)，每条编辑只仿真一次，渲染成功的 RGB 草稿直接交给 H3。加 `--workflow fitted` 恢复拟合与重放，需要严格复核时继续加 `--with-reviews`。H3 退出后使用本地 Qwen 和 CF_proxy 评分。生成中断时重跑原命令即可复用匹配的缓存。可用 `--out` 指定独立实验目录，复跑时保持一致。
 
-默认结果在 `outputs/code2video_editing/bottom53/`。成片位于 `predicted/<split>/cases/<scene>/<case_id>/output.mp4`。`scores/scores.csv` 列出全部 53 例的评分和错误，`scores/comparison.csv` 给出每例相对 H3 的分数变化，`scores/paired_summary.json` 仅对两项评审都有效的样例做配对比较，Joint 差值以百分点计。缺失成片或评分失败时仍会汇总可用结果并返回非零退出码。请结合有效样本数解读结果，尤其关注弹性体和流体的重建与重放审核。
+默认结果在 `outputs/code2video_editing/bottom53_direct/`。用 `--workflow fitted` 继续使用 `outputs/code2video_editing/bottom53/`，仅评分时也要选相同工作流或指定相同的 `--out`。成片位于 `predicted/<split>/cases/<scene>/<case_id>/output.mp4`。`scores/scores.csv` 列出全部 53 例的评分和错误，`scores/comparison.csv` 给出每例相对 H3 的分数变化，`scores/paired_summary.json` 仅对两项评审都有效的样例做配对比较，Joint 差值以百分点计。缺失成片或评分失败时仍会汇总可用结果并返回非零退出码。请结合有效样本数解读结果，尤其关注弹性体和流体的重建与重放误差。
+
+参数化资产实验可在生成、续跑和 `--score-only` 时传入相同的 `--asset-mode primitive` 或 `--asset-mode compound`。默认输出分别为 `bottom53_direct_primitive/` 和 `bottom53_direct_compound/`。两种模式已接入刚体和四类 MPM 材料。请同时检查成片覆盖率，按[物理机制](phycove_materials.md)区分体积形变、布料约束和持续入流等任务。
 
 ## 本地运行条件
 

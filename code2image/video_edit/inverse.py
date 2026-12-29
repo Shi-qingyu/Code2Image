@@ -31,6 +31,8 @@ sand: gs.materials.MPM.Sand for grains, friction_angle (deg, 0..89)
 liquid: gs.materials.MPM.Liquid for fluids, kinematic_viscosity (m^2/s, water ~1e-6).
 MPM uses density, young (Pa), poisson (unit 1, 0..0.49) and the indicated
 material-specific parameter. No mass, rigid friction or restitution on MPM.
+Each fill has its own body. Initialize it moving with the vessel unless the
+source shows relative motion. Fit initial position on the vessel only.
 Example: body('water', gs.materials.MPM.Liquid, density=1000, young=16000,
 poisson=0.25, kinematic_viscosity=1e-6). Use a positive poisson for liquids.
 Use the same property names and units in the fit variables. MPM pose tracks
@@ -168,6 +170,8 @@ def _validate(spec, scene, program):
         unique.add(key)
         initial = _value(v, objects, bodies)
         if field == "position":
+            if "fill" in objects[name]:
+                raise ValueError("Fit the vessel position, not its contents independently")
             diameter = max(objects[name]["size"])
             low, high = initial - diameter, initial + diameter
         a, b = (number(v[k], k, low, high) for k in ("min", "max"))
@@ -220,6 +224,7 @@ def author(args, source: Path, out: Path, client):
 
 def _candidate(scene, program, variables, values):
     """Materialize a fresh copy so no trial inherits the previous solver state."""
+    original = {obj["id"]: obj["position"] for obj in scene["objects"]}
     scene, program = deepcopy(scene), deepcopy(program)
     objects = {o["id"]: o for o in scene["objects"]}
     for variable, value in zip(variables, values, strict=True):
@@ -229,6 +234,11 @@ def _candidate(scene, program, variables, values):
             target[field][variable["axis"]] = float(value)
         else:
             target[field] = float(value)
+    for obj in scene["objects"]:
+        if "fill" in obj:
+            vessel = obj["fill"]["container"]
+            delta = np.asarray(objects[vessel]["position"]) - original[vessel]
+            obj["position"] = (np.asarray(obj["position"]) + delta).tolist()
     return scene, compile_program(serialize_program(program), scene)
 
 

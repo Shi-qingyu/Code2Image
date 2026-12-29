@@ -137,7 +137,8 @@ def test_oracle_relative_rotation_rescaling_and_absence(tmp_path):
         oracle.write_motion(scene, src, dst, {}, out)
 
 
-def test_asset_registration_with_mock_decoder(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_fill", [False, True])
+def test_asset_registration_with_mock_decoder(tmp_path, monkeypatch, with_fill):
     """Keep the real camera, joint registration, mesh and covariance exports."""
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -147,12 +148,21 @@ def test_asset_registration_with_mock_decoder(tmp_path, monkeypatch):
     trimesh = pytest.importorskip("trimesh")
     from code2image import genesis_reconstruction as recon
 
-    scene, _ = _fixtures(tmp_path)
-    _save(tmp_path / "inventory.json", {"objects": [
-        {"id": "ball", "appearance": "textured sphere", "motion": "moving right"}]})
-    _save(tmp_path / "scene_plan.json", dict(
-        objects=[dict(id="ball", dynamic=True, shape="sphere", material_candidates=["rubber"],
-                      size_m=[.32]*3, resting_on=None)], contact_chain=[]))
+    scene, rows = _fixtures(tmp_path)
+    inventory = [dict(id="ball", appearance="textured object", motion="moving right")]
+    bodies = [dict(id="ball", dynamic=True, shape="mesh" if with_fill else "sphere",
+                   material_candidates=["rubber"], size_m=[.32]*3, resting_on=None)]
+    if with_fill:
+        inventory.append(dict(id="water", appearance="clear liquid", motion="sloshes",
+                              keyframe=3, bbox_2d=[470, 450, 530, 510]))
+        bodies.append(dict(id="water", dynamic=True, shape="mesh", material_candidates=["water"],
+                           simulation_material="liquid", resting_on=None,
+                           fill=dict(container="ball", section="round", fraction=.7)))
+        rows.extend(dict(frame_index=i, id="water", status="unknown", confidence=0.,
+                         mask_path=None) for i in range(7))
+        _save(tmp_path / "tracks.json", dict(tracks=rows))
+    _save(tmp_path / "inventory.json", dict(objects=inventory))
+    _save(tmp_path / "scene_plan.json", dict(objects=bodies, contact_chain=[]))
     _save(tmp_path / "frames.json", dict(width=160, height=90, fps=24, frames=list(range(7))))
     K, view = np.array(scene["K"]), np.array(scene["view"])
     yy, xx = np.indices((90, 160))
@@ -190,9 +200,22 @@ def test_asset_registration_with_mock_decoder(tmp_path, monkeypatch):
     result = json.loads((tmp_path / "scene_assets.json").read_text())
     assert result["ground_inliers"] > .95
     assert result["calibration"]["scale_source"] == "gpt_size_m"
-    item, support = result["objects"]
+    item, *contents, support = result["objects"]
     assert support["shape"] == "plane" and support["asset"] is None
     assert item["keyframe"] == 3
     with np.load(item["asset"], allow_pickle=False) as cloud:
         assert np.all(np.linalg.eigvalsh(cloud["covariances"]) > 0)
     np.testing.assert_allclose(item["size"], [.32, .32, .32], atol=.025)
+    if with_fill:
+        water, = contents
+        assert item["hollow"] and water["reconstruction"]["proxy"] == "cavity"
+        assert trimesh.load_mesh(water["mesh"]).is_volume
+        with np.load(water["asset"]) as cloud:
+            assert (abs(cloud["means"]) <= np.asarray(water["size"])/2).all()
+            assert np.all(np.linalg.eigvalsh(cloud["covariances"]) > 0)
+        pose.estimate(dict(source=tmp_path, out=tmp_path))
+        with np.load(tmp_path / "poses.npz") as poses:
+            assert not poses["observed"][:, 1].any()
+            delta = np.array(water["position"]) - item["position"]
+            np.testing.assert_allclose(poses["positions"][:, 1],
+                poses["positions"][:, 0] + poses["rotations"][:, 0] @ delta)

@@ -1,16 +1,17 @@
 """Coordinate shared source stages and independently cached edit mentions."""
 
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 from .. import runtime
 from . import evidence, gpt_tasks, planning
 from .cache import Stage, digest, read, signature
 
-STAGES = ("prepare", "observe", "track", "scene", "assets", "pose", "program", "fit",
+STAGES = ("prepare", "observe", "track", "scene", "assets", "keyframes", "pose", "program", "fit",
           "replay", "edit", "simulate", "render", "refine")
 HERE = Path(__file__).parent
 
@@ -27,17 +28,21 @@ def _model(path):
     return dict(model=path.name, revision=signature([str(path), files]))
 
 
-@contextmanager
-def _anonymous(frames):
-    """No dataset paths, output names or case IDs in worker inputs."""
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        paths = []
-        for i, frame in enumerate(frames):
-            dest = root / f"{i:05d}.png"
-            shutil.copyfile(frame, dest)
-            paths.append(dest)
-        yield root, paths
+def _copy_files(pairs):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda pair: shutil.copyfile(*pair), pairs))
+
+
+def _copy_masks(source, dest):
+    paths = []
+    dest.mkdir()
+    for folder in source.iterdir():
+        if not folder.is_dir():
+            continue
+        target = dest / folder.name
+        target.mkdir()
+        paths.extend((mask, target / mask.name) for mask in folder.glob("*.png"))
+    _copy_files(paths)
 
 
 class Pipeline:
@@ -50,6 +55,27 @@ class Pipeline:
         self.dirty = False
         self.invalid_intents = set()
         self.published = []
+        self.workers = None
+        self.scratch = self.prior_tracks = None
+
+    @contextmanager
+    def _inputs(self):
+        """Anonymize paths once per scene. Never share prompt or output directories."""
+        with TemporaryDirectory() as tmp:
+            root = self.scratch or Path(tmp)
+            local = root / "frames"
+            paths = [local / f"{i:05d}.png" for i in range(len(self.frames))]
+            if not local.exists():
+                local.mkdir()
+                _copy_files(zip(self.frames, paths, strict=True))
+            yield Path(mkdtemp(dir=root)), paths
+
+    def model_worker(self, python, module, job, device, **kwargs):
+        runner = self.workers.run_worker if self.workers else runtime.run_worker
+        runner(python, module, job, device, **kwargs)
+
+    def render_slot(self):
+        return self.workers.render_slot(self.args) if self.workers else nullcontext(self.args)
 
     def _stage(self, name, inputs, config, outputs, case=None):
         folder = self.source if case is None else self.root / "cases" / case.name
@@ -76,7 +102,16 @@ class Pipeline:
         return True
 
     def run(self):
+        for _ in self.stages():
+            pass
+
+    def stages(self):
+        """Pause between model families when several stages must share a GPU."""
         args = self.args
+        if getattr(args, "reuse_direct_run", None):
+            from .downstream import VideoStages
+            VideoStages(self).branches()
+            return
         source = self.cases[0].source
         config = dict(code=_code("evidence.py", "../bench/phycove_media.py"), fps=24, frames=96)
         try:
@@ -92,45 +127,69 @@ class Pipeline:
             return
         self.info = read(self.source / "frames.json") if not self.dirty else {}
         self.prepared = prep.key
-        self.observe()
-        if args.stop_after == "observe":
-            return
-        self.track()
-        if args.stop_after == "track":
-            return
-        self.scene()
+        with TemporaryDirectory() as tmp:
+            # On shared GPUs the scheduler may finish observation for the entire
+            # batch first. Do not pin 96 local frames per queued scene in that case.
+            if not self.workers or "observe" not in self.workers.plan.barriers():
+                self.scratch = Path(tmp)
+            self.observe()
+            if args.stop_after == "observe":
+                return
+            yield "observe"
+            self.scratch = Path(tmp)
+            self.track()
+            if args.stop_after == "track":
+                return
+            self.scene()
+        self.scratch = self.prior_tracks = None
         if args.stop_after != "scene":
+            yield "track"
             from .downstream import VideoStages
-            VideoStages(self).run()
+            yield from VideoStages(self).stages()
 
-    def observe(self, review=None):
+    def observe(self, review=None, *, additions=None):
         args = self.args
         config = dict(_model(args.qwen_model), devices=args.qwen_devices, seed=args.seed,
                       code=_code("planning.py", "../vlm_worker.py"), repairs=args.repairs,
                       prompt=planning.PROMPT_VERSION)
         obs = self._stage("observe", dict(prepare=self.prepared), config, ["inventory.json"])
         missing = _dependencies(args.qwen_python, args.qwen_model, args.qwen_devices)
-        refresh = self._needed(obs, force=bool(review), dependencies=missing)
-        self.inventory = None
-        if not self.dirty and (not refresh or review):
+        refresh = self._needed(obs, force=bool(review or additions), dependencies=missing)
+        if additions:
+            # Re-resolve every mention against the expanded inventory. Do not
+            # ask the observer to rediscover objects already anchored by GPT.
+            self.inventory = gpt_tasks.extend_inventory(self.inventory, additions)
+            if args.workflow in ("direct", "focused"):
+                # The planner already provided boxes for all added instances.
+                # There are no per-edit Qwen requests to run in this workflow.
+                with obs.publish() as out:
+                    runtime.write_json(out / "inventory.json", self.inventory)
+                self.observed = dict(observe=obs.key, inventory=signature(self.inventory))
+                return
+        elif not self.dirty and (not refresh or review):
             self.inventory = planning.normalize_inventory(read(self.source / "inventory.json"))
+        else:
+            self.inventory = None
 
         def intent_stage(case):
             deps = dict(observe=obs.key, inventory=signature(self.inventory),
                         instruction=signature(case.instruction))
             return self._stage("intent", deps, config, ["intent.json"], case)
 
-        pending = {f"i{i}": case for i, case in enumerate(self.cases)
+        # Direct editing resolves the instruction against the frozen assets in GPT.
+        # No edit-specific data needs to reach the source perception worker.
+        mentions = self.cases if args.workflow == "fitted" else ()
+        pending = {f"i{i}": case for i, case in enumerate(mentions)
                    if refresh or self._needed(intent_stage(case), dependencies=missing)}
         if refresh or pending:
-            with _anonymous(self.frames) as (work, frames):
+            with self._inputs() as (work, frames):
                 job = dict(model=args.qwen_model, seed=args.seed, frames=frames, out=work,
                            indices=self.info["indices"], inventory=self.inventory, review=review,
-                           entry_index=_entry(self.info["frames"]) if refresh else None,
+                           entry_index=_entry(self.info["frames"]) if refresh and not additions else None,
                            instructions={k: v.instruction for k, v in pending.items()},
                            repairs=args.repairs)
                 try:
-                    runtime.run_worker(args.qwen_python, "video_edit.planning", job, args.qwen_devices)
+                    self.model_worker(args.qwen_python, "video_edit.planning", job, args.qwen_devices)
                 except Exception as exc:
                     if refresh:
                         obs.log("failed", str(exc))
@@ -143,7 +202,8 @@ class Pipeline:
                         intent_stage(case).save_attempts(work / "attempts" / key)
                 if refresh:
                     with obs.publish() as out:
-                        self.inventory = planning.normalize_inventory(read(work / "inventory.json"))
+                        if not additions:
+                            self.inventory = planning.normalize_inventory(read(work / "inventory.json"))
                         runtime.write_json(out / "inventory.json", self.inventory)
                 for key, case in pending.items():
                     try:
@@ -154,27 +214,39 @@ class Pipeline:
                             intent = planning.normalize_intent(read(work / f"{key}.json"),
                                                                self.inventory, case.instruction)
                             runtime.write_json(out / "intent.json", intent)
+                        self.invalid_intents.discard(case.name)
                     except (OSError, ValueError, KeyError):
                         self.invalid_intents.add(case.name)
-                        self.failed = True
         self.observed = dict(observe=obs.key, inventory=signature(self.inventory))
 
-    def track(self, *, force=False):
+    def track(self, *, force=False, added_ids=None):
         args = self.args
         config = dict(_model(args.sam3_model), devices=args.sam3_devices, seed=args.seed,
                       code=_code("tracking.py", "../segmentation.py", "evidence.py"))
         stage = self._stage("track", self.observed, config, ["tracks.json", "masks", "tracks.mp4"])
         missing = _dependencies(args.sam3_python, args.sam3_model, args.sam3_devices)
         if self._needed(stage, force=force, dependencies=missing):
-            with stage.publish() as out, _anonymous(self.frames) as (work, frames):
+            with stage.publish() as out, self._inputs() as (work, frames):
                 job = dict(frames=frames, out=work, inventory=self.inventory, device="cuda",
                            seed=args.seed, model=args.sam3_model)
-                runtime.run_worker(args.sam3_python, "video_edit.tracking", job, args.sam3_devices)
+                if added_ids:
+                    # The previous stage is still published until the merged result passes
+                    # validation. Keep benchmark names and case instructions out of the job.
+                    previous = self.prior_tracks
+                    if previous is None:
+                        previous = work / "previous"
+                        previous.mkdir()
+                        runtime.write_json(previous / "tracks.json", self.tracks)
+                        _copy_masks(self.source / "masks", previous / "masks")
+                    job.update(previous=previous, added_ids=added_ids)
+                self.model_worker(args.sam3_python, "video_edit.tracking", job, args.sam3_devices)
                 tracks = read(work / "tracks.json")
                 _check_tracks(tracks, self.inventory, work)
-                shutil.copytree(work / "masks", out / "masks")
+                _copy_masks(work / "masks", out / "masks")
                 runtime.write_json(out / "tracks.json", tracks)
                 evidence.overlay(frames, tracks, work, out / "tracks.mp4")
+                if self.scratch:
+                    self.prior_tracks = work
         self.tracked = stage.key
         self.tracks = read(self.source / "tracks.json") if not self.dirty else None
         # The planner also sees mask contours. A re-segmentation may change
@@ -184,7 +256,11 @@ class Pipeline:
 
     def scene(self):
         args = self.args
-        config = dict(code=_code("gpt_tasks.py", "../gpt.py"), model=args.gpt_model,
+        asset_mode = getattr(args, "asset_mode", "sam3d")
+        files = ("gpt_tasks.py", "../gpt.py")
+        if asset_mode != "sam3d":
+            files += ("primitives.py", "../genesis_program.py")
+        config = dict(code=_code(*files), model=args.gpt_model, asset_mode=asset_mode,
                       effort=args.gpt_effort, api=args.gpt_api, endpoint=signature(args.gpt_base_url),
                       prompt=gpt_tasks.PROMPT_VERSION, repairs=args.repairs, reviews=args.reviews)
         missing = []
@@ -215,6 +291,13 @@ class Pipeline:
                 finally:
                     stage.save_attempts(attempts)
             if "review" not in result:
+                additions = result.pop("additions", [])
+                if additions:
+                    stage.log("objects_added", ", ".join(o["id"] for o in additions))
+                    self.observe(additions=additions)
+                    added = [obj["id"] for obj in additions] if args.workflow in ("focused", "direct") else None
+                    self.track(force=True, added_ids=added)
+                    stage = scene_stage()
                 with stage.publish() as out:
                     runtime.write_json(out / "scene_plan.json", result)
                 return

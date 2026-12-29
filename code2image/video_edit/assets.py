@@ -241,6 +241,24 @@ def _vessel(size, section, fraction):
     return vertices, faces, volume, -h + wall + height / 2
 
 
+def _fill_cloud(path, size, section, color, liquid):
+    """Approximate a contained volume when only the vessel was segmented."""
+    # Use a local, deterministic lattice so the renderer can bind the same
+    # Gaussian IDs to the solver's material particles throughout the edit.
+    counts = np.maximum(2, np.ceil(20 * size / max(size)).astype(int))
+    axes = [((np.arange(n) + .5) / n - .5) for n in counts]
+    points = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    if section == "round":
+        points = points[np.square(points[:, :2]).sum(axis=1) <= .25]
+    n = len(points)
+    covariance = np.diag(np.square(.57 * size / counts)).astype(np.float32)
+    np.savez(path, means=(points * size).astype(np.float32),
+             covariances=np.broadcast_to(covariance, (n, 3, 3)),
+             colors=np.broadcast_to(np.asarray(color, np.float32), (n, 3)),
+             opacities=np.full(n, .07 if liquid else .5, np.float32))
+    return n
+
+
 def _place_contents(objects, assets, source):
     """Use separate collision geometry so the reconstructed vessel cannot be a solid plug."""
     for obj in objects.values():
@@ -256,6 +274,15 @@ def _place_contents(objects, assets, source):
         volume = (trimesh.creation.cylinder(radius=.5, height=1., sections=32)
                   if fill["section"] == "round" else trimesh.creation.box())
         volume.apply_scale(size)
+        if not obj.get("asset"):
+            # No independent SAM mask (common for transparent water). Use
+            # the observed surface color and the registered cavity, never a
+            # copy of the vessel's mesh, splats or motion measurements.
+            stem = f"fill_{obj['id']}"
+            count = _fill_cloud(assets / (stem + ".npz"), size, fill["section"],
+                                obj.pop("surface_color"), obj["simulation_material"] == "liquid")
+            obj.update(asset=str(source / "assets" / (stem + ".npz")), mesh=stem,
+                       size=size.tolist(), reconstruction=dict(proxy="cavity", gaussians=count))
         for body, mesh in ((vessel, shell), (obj, volume)):
             filename = Path(body["mesh"]).stem + "_collision.obj"
             mesh.export(assets / filename)
@@ -298,8 +325,11 @@ def reconstruct(job, model=None):
     from ..genesis_reconstruction import _observe, _register, _export
 
     source, out = Path(job["source"]).resolve(), Path(job["out"]).resolve()
-    info, inventory, plan, raw = (read(source / f"{f}.json")
-                                 for f in ("frames", "inventory", "scene_plan", "tracks"))
+    info, inventory, plan = (read(source / f"{f}.json") for f in ("frames", "inventory", "scene_plan"))
+    focused = job.get("focused", False)
+    observations_dir = Path(job["tracks_source"]) if focused and job.get("tracks_source") else source
+    raw = read(observations_dir / "tracks.json")
+    keyframes = raw.get("focused_keyframes", {}) if focused else {}
     size = (info["width"], info["height"])
     width = job["width"]
     canvas = (width, width * 9 // 16)
@@ -326,14 +356,29 @@ def reconstruct(job, model=None):
         obj.update(description=obs.get("appearance", "ground support"),
                    material=obj["material_candidates"][0], reconstruct=obj["shape"] != "plane")
         if obj["reconstruct"]:
-            obj["keyframe"] = _keyframe(source, obj, tracks[k].values(), size)
+            if "fill" in obj and not any(r["status"] == "visible" for r in tracks[k].values()):
+                image = _image(source, obs["keyframe"])
+                bounds = np.array(obs["bbox_2d"]) * np.tile(size, 2) / 1000
+                x, y = np.floor(bounds[:2]).astype(int)
+                r, b = np.ceil(bounds[2:]).astype(int)
+                obj["surface_color"] = (np.median(image[y:b, x:r], axis=(0, 1)) / 255).tolist()
+                obj["keyframe"] = obs["keyframe"]
+                continue
+            # A separately validated observation avoids mixed early silhouettes
+            # when a moving body first emerges from behind an attached object.
+            if k in keyframes:
+                obj["keyframe"] = keyframes[k]
+                if tracks[k].get(obj["keyframe"], {}).get("status") != "visible":
+                    raise ValueError(f"{k}: missing focused keyframe")
+            else:
+                obj["keyframe"] = _keyframe(observations_dir, obj, tracks[k].values(), size)
             selected[obj["keyframe"]].append(k)
     if not selected:
         raise ValueError("No reconstructable source objects")
     assets = out / "assets"
     assets.mkdir(parents=True, exist_ok=True)
     indices = sorted(set(np.linspace(0, len(info["frames"])-1, 17, dtype=int).tolist()) | set(selected))
-    coverage = _plate(source, {k: tracks[k] for k, v in objects.items() if v["reconstruct"]},
+    coverage = _plate(observations_dir, {k: tracks[k] for k, v in objects.items() if v["reconstruct"]},
                       size, indices, canvas, out)
     model = model if model is not None else load_model(job["config"])
     pipeline = model._pipeline
@@ -352,14 +397,14 @@ def reconstruct(job, model=None):
             if i == 0:
                 reference = depth.copy()
                 rotation, native_K, height, inliers = _reference(
-                    source, objects, tracks, i, xyz, _array(prediction["intrinsics"]), size)
+                    observations_dir, objects, tracks, i, xyz, _array(prediction["intrinsics"]), size)
                 K = native_K * ratio
                 K[2, 2] = 1
                 K[:2, 2] += (ratio - 1) / 2
             factor = _depth_scale(reference, depth)
             for k in selected[i]:
                 print(f"SAM 3D Objects: {k}, frame {i}", flush=True)
-                mask = _visible_mask(source, k, tracks[k][i], size)
+                mask = _visible_mask(observations_dir, k, tracks[k][i], size)
                 result = model(image, mask, seed=job["seed"], pointmap=pointmap)
                 obs = _observe(objects[k], result, mask, depth, rotation, ratio,
                                np.zeros(2), Path(tmp) / f"{len(observations)}.npz")

@@ -1,6 +1,42 @@
 # Code2Video 物理视频编辑实施计划
 
-**默认成片路径为 M7 全局草稿加噪。** 在仓库根目录运行 `bash scripts/run_code2video_editing.sh`，默认处理同一源片的加速和定时删除，逐条写出 H3 成片及三栏对比。已有两条 CPU 草稿时，可用 `bash scripts/run_ball_box_rebound_draft_init.sh` 直接运行 H3。详见 [M2–M7 运行指南](docs/code2video_editing_m2_m5.md)。
+## 局部仿真推理
+
+使用 [run_code2video_focused.sh](scripts/run_code2video_focused.sh) 可以保留源片背景，只重绘参与编辑的物体。新流程使用 SAM 3D 外观、基本几何体或简化凸包碰撞，并从草稿加噪强度 `0.8` 开始 H3 精修。支持读取已有 Direct 实验的初态和补丁，具体命令见[局部仿真推理说明](docs/code2video_focused.md)。
+
+## 当前默认流程
+
+Direct 可通过 `--asset-mode primitive` 使用基本几何体，或通过 `--asset-mode compound` 组合多个部件。两者均支持刚体、弹性体、弹塑性体、液体和沙粒，从源片观测估计米制几何，并在 CPU 上渲染彩色草稿。参见[参数化资产用法和限制](docs/code2video_editing_m2_m5.md#使用基本几何体与组合几何体)与[基准材质盘点](docs/phycove_materials.md)。下图展示默认 `sam3d` 模式。
+
+`bash scripts/run_code2video_editing.sh` 默认使用 `--workflow direct`。输入为一段源视频和一条或多条编辑指令。每段源片只重建一次，编辑分支共享同一份不可变的物理初态。详见[运行命令、产物和限制](docs/code2video_editing_m2_m5.md)。
+
+```mermaid
+flowchart TD
+    V[源视频] --> P[Qwen 观测和 SAM 3 跟踪]
+    P --> G[GPT 核对实例、支撑关系和几何尺度]
+    G --> A[按物体选关键帧，SAM 3D 重建资产和相机]
+    A --> K[稀疏中心、早期速度和首帧位置估计]
+    K --> I[GPT 看源帧并推断材质、物性、位姿和初速度]
+    V --> I
+    I --> F[校验并冻结源场景和初态]
+    F --> E[GPT 生成局部编辑补丁]
+    U[编辑指令] --> E
+    E --> S[应用补丁，Genesis 仿真]
+    S --> R[3DGS 渲染 RGB 草稿]
+    R --> H[H3 编码草稿，加噪并去噪]
+    V -->|外观参考| H
+    U --> H
+    H --> O[编辑成片]
+```
+
+1. 感知阶段只看源片。GPT 的第一次几何规划为资产重建提供实例、尺度、支撑和容器先验。SAM 3D 按每个物体的可见性选择关键帧。源帧索引、轴向和单位在各阶段保持一致。
+2. [初态推断](code2image/video_edit/direct.py)结合带物体 ID 的视频抽帧与[稀疏观测](code2image/video_edit/keyframe_scene.py)。关键帧可能晚于物体入画或碰撞，GPT 可以修正初始中心和相对朝向，并用 `assumptions` 记录无法由单目源片唯一确定的参数。模型输出 JSON，程序据此生成受限的 Genesis 输入。
+3. [编辑](code2image/video_edit/editor.py)独立读取冻结场景、源帧和单条原始指令。[补丁编译器](code2image/video_edit/patch.py)将资产、物性和初态变更应用到副本，保留可检查的差异和定时干预。每条编辑只仿真一次，渲染器与仿真器共用这份副本。背景底图在后续物体经过的区域尽量复用首帧清晰像素，避免把落地后的物体留在背景里。H3 读取 RGB 草稿作为加噪起点。
+4. 这条路径省去逐帧 3D 姿态估计、物理参数搜索和未编辑源片重放，仍保留 2D 跟踪和跨关键帧注册。关键帧选错、原始背景残影、未知外力或约束都可能影响结果。诊断时先对照源帧和初态，再看草稿的物体轨迹，最后检查精修前后的外观与运动。
+
+## 备选的拟合流程及原始实验设计
+
+下文 M1–M7 的密集位姿、参数拟合与重放方案由 `--workflow fitted` 保留，用于对照和排错。脚本入口默认运行上面的简化流程。
 
 **第一轮只做 PhyCoVE 的子集，先让同一段源视频生成一份能重放的物理程序，再从这份程序派生多个编辑。** M0 可直接使用现有脚本。新增代码从 M1 开始，每次实现一个里程碑，保存中间结果，按该节的验收条件决定能否进入下一步。文末有可直接交给 agent 的首个任务。
 
@@ -18,17 +54,19 @@ flowchart TD
     G --> A[SAM 3D 资产、相机配准、轨迹估计]
     A --> P[GPT 编写源物理程序和反演方案]
     P --> F[编译、数值拟合、Genesis 重放]
-    F --> D[GPT 对照源片诊断偏差]
+    F -->|默认| B[冻结源程序]
+    F -->|--with-reviews| D[GPT 对照源片诊断偏差]
     D -->|修正程序或参数范围| P
-    D -->|通过重放验收| B[冻结源程序]
+    D -->|通过重放验收| B
     U[编辑指令] --> I[Qwen 提取候选对象与指令原文]
     Q --> I
     I --> E[GPT 确定干预并编写代码补丁]
     B --> E
     E --> R[Genesis 重新仿真与 3DGS 渲染]
-    R --> V[GPT 核对指令与物理后果]
+    R -->|默认| W[编辑草稿]
+    R -->|--with-reviews| V[GPT 核对指令与物理后果]
     V -->|修正补丁| E
-    V -->|验收通过| W[编辑草稿]
+    V -->|验收通过| W
     S --> PE[Qwen PE]
     U --> PE
     W --> PE
@@ -36,6 +74,8 @@ flowchart TD
     S -->|Video 1| H
     W -->|Video 2| H
 ```
+
+默认跳过下文的 `review_replay` 和 `review_edit`。源片重放误差仅供诊断。使用 `--with-reviews` 可启用相应复核、重试和验收条件。
 
 ### GPT 的两类任务
 
@@ -310,13 +350,13 @@ M1 已支持运行到 `scene`。首次启动请查看 [M1 环境变量和完整�
   --gpt-model "$GPT_MODEL" --gpt-effort medium --stop-after replay
 
 # M5 复用冻结的物理程序，执行编辑并渲染
-bash scripts/run_code2video_editing.sh \
+bash scripts/run_code2video_editing.sh --workflow fitted \
   --data data/PhyCoVE --out outputs/code2video_editing/pilot --mode predicted \
   --case ball_box_rebound/edit_fast_initial_velocity --resume \
   --gpt-model "$GPT_MODEL" --gpt-effort medium --seed 42 --stop-after render
 
-# M7 读取已发布的草稿，生成 H3 成片及 Source | Target | Output 对比
-bash scripts/run_code2video_editing.sh --start-at refine \
+# M7 读取已发布的草稿，生成 H3 成片，有基线时按 Source | Target | H3 baseline | Output 对比
+bash scripts/run_code2video_editing.sh --workflow fitted --start-at refine \
   --case ball_box_rebound/edit_fast_initial_velocity --seed 42
 ```
 

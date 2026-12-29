@@ -161,6 +161,44 @@ def test_repair_and_supplement_are_separate(pilot):
     assert len(list(p.src.glob("attempts/scene/*/00?.json"))) == 3
 
 
+def test_anchored_addition_retracks_and_refreshes_intents_without_review(pilot):
+    p = pilot
+    added = dict(id="curtain", appearance="black hanging strips", motion="opens",
+                 keyframe=0, bbox_2d=[360, 520, 450, 670])
+    plan = deepcopy(PLAN)
+    plan["objects"].append(dict(plan["objects"][0], id="curtain", shape="mesh",
+                                evidence="strips lift as the ball passes"))
+    p.replies = [dict(plan, additions=[added])]
+    assert p.cli("--reviews", "0") == 0
+    assert p.calls.count("track") == 2 and p.calls.count("observe") == 1
+    assert p.calls.count("edit 1 ball") == p.calls.count("edit 2 ball") == 2
+    assert read(p.src / "inventory.json")["objects"][-1]["id"] == "curtain"
+    assert (p.src / "masks/curtain/00095.png").is_file()
+    assert read(p.src / "scene_plan.json")["objects"][-1]["id"] == "curtain"
+    calls = p.calls.copy()
+    assert p.cli("--reviews", "0") == 0
+    assert p.calls == calls and len(p.requests) == 1
+
+
+def test_contents_require_independent_grounded_id():
+    inv = deepcopy(INVENTORY)
+    inv["objects"][0].update(id="cup", appearance="White mug filled with clear liquid.")
+    plan = deepcopy(PLAN)
+    plan["objects"][0].update(id="cup", shape="mesh", simulation_material="rigid")
+    with pytest.raises(ValueError, match="register the liquid"):
+        gpt_tasks.parse_plan(plan, inv, [0, 95])
+    plan["objects"].append(dict(plan["objects"][0], id="water", resting_on=None,
+        simulation_material="liquid", fill=dict(container="cup", section="round", fraction=.9)))
+    water = dict(id="water", appearance="clear surface", motion="splashes",
+                 keyframe=0, bbox_2d=[12, 6, 75, 25])
+    plan["additions"] = [water]
+    assert gpt_tasks.parse_plan(plan, inv, [0, 95]) == plan
+    for invalid in (dict(id="cup"), dict(id="../water"), dict(keyframe=3),
+                    dict(bbox_2d=[0, 0, 0, 10]), dict(observations=[])):
+        with pytest.raises(ValueError):
+            gpt_tasks.parse_plan(dict(plan, additions=[dict(water, **invalid)]), inv, [0, 95])
+
+
 @pytest.mark.parametrize("response", [RuntimeError("service unavailable"), dict(objects=[]),
                                       dict(review=dict(frames=[3], objects=[]))])
 def test_gpt_failure_closed(pilot, response):

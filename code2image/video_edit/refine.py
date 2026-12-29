@@ -1,11 +1,12 @@
 """Refine M5 drafts with a local H3 initializer or the legacy dual-reference arm."""
 
 from copy import copy
+from functools import partial
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..bench import inference, phycove_media, phycove_render
+from ..bench import h3, inference, phycove_media, phycove_render
 from ..runtime import write_json
 from .cache import Stage, digest, read
 from .h3_draft import PIPELINE, SGLANG_VERSION
@@ -29,12 +30,22 @@ def _draft_parameters(args, item, spec):
                 draft_init=spec)
 
 
+def _draft_spec(stage, item):
+    # A sweep can run multiple strengths in one server session. The stage key
+    # and spec must be identical for a prepared request and a live request.
+    config = stage.record["config"]
+    spec = dict(id=stage.key, path=item["draft"], draft_sha256=item["draft_sha256"],
+                strength=config["strength"])
+    if config.get("noise_schedule") == "exact":
+        spec["schedule"] = "exact"
+    return spec
+
+
 def _generate_from_drafts(args, root, pending):
     if args.ref2va_url:
         raise ValueError("Draft initialization requires the local H3 extension")
     command = inference.server_command(args, "ref2va") + ["--pipeline-class-name", PIPELINE]
-    jobs = {stage.key: dict(id=stage.key, path=item["draft"], draft_sha256=item["draft_sha256"],
-                            strength=args.noise_strength) for stage, item in pending}
+    jobs = {stage.key: _draft_spec(stage, item) for stage, item in pending}
     with TemporaryDirectory(dir=root) as tmp:
         session = Path(tmp).resolve()
         write_json(session / "jobs.json", jobs)
@@ -46,9 +57,9 @@ def _generate_from_drafts(args, root, pending):
         with inference.local_service(args, "ref2va_draft", command, args.devices, args.port,
                                      env_overrides=env) as url:
             for stage, item in pending:
-                print(f"[H3 draft init] {item['case']} strength={args.noise_strength}", flush=True)
+                spec = jobs[stage.key]
+                print(f"[H3 draft init] {item['case']} strength={spec['strength']}", flush=True)
                 with stage.publish() as work:
-                    spec = jobs[stage.key]
                     params = _draft_parameters(args, item, spec)
                     output = work / "output.mp4"
                     inference.generate_video(args, url, output, params)
@@ -60,6 +71,8 @@ def _generate_from_drafts(args, root, pending):
                     actual = read(receipt)
                     expected = dict(spec, pipeline=PIPELINE, sglang=SGLANG_VERSION,
                                     seed=args.seed, full_steps=args.steps)
+                    if spec.get("schedule") == "exact":
+                        expected["video_sigma"] = spec["strength"]
                     if any(actual.get(k) != v for k, v in expected.items()):
                         raise RuntimeError("H3 draft initialization receipt does not match request")
                     phycove_media.remove_audio(output)
@@ -87,24 +100,67 @@ def _generate_dual(args, root, pending):
                     (pe.out / "cases" / item["case"] / "pe_dual.json").replace(work / "pe_dual.json")
 
 
+def _h3_baseline(args, case):
+    if args.split == "custom":
+        return None
+    path = args.h3_baseline_root / args.split / case.name / "edited.mp4"
+    return path if path.is_file() else None
+
+
 def run(args, cases):
+    run_splits(args, [(args, cases)])
+
+
+def run_splits(args, batches):
+    """Pool draft requests into one H3 session while retaining per-split stage roots."""
+    pending, comparisons = [], []
+    for part, cases in batches:
+        jobs, compare = _prepare(part, cases)
+        pending.extend(jobs)
+        if compare is not None:
+            comparisons.append(compare)
+    if pending:
+        root = args.out / args.mode
+        if args.split != "both":
+            root /= args.split
+        root.mkdir(exist_ok=True, parents=True)
+        generate = _generate_from_drafts if args.noise_mode == "global" else _generate_dual
+        generate(args, root, pending)
+    for compare in comparisons:
+        compare()
+
+
+def _prepare(args, cases):
     root = args.out / args.mode / args.split
     drafts = args.draft_root or root / "drafts"
     use_draft_init = args.noise_mode == "global"
+    request_only = getattr(args, "request_only", False)
+    if request_only and not use_draft_init:
+        raise ValueError("Request preparation requires --noise-mode global")
+    schedule = getattr(args, "noise_schedule", "nearest")
+    custom = args.split == "custom"
     if args.dry_run:
-        method = f"source + draft init, sigma≈{args.noise_strength}" if use_draft_init else "dual"
+        relation = "=" if schedule == "exact" else "≈"
+        method = f"source + draft init, sigma{relation}{args.noise_strength}" if use_draft_init else "dual"
         for case in cases:
-            print(f"cases/{case.name} refine: planned (H3 {method}, Source | Target | Output)")
-        return
+            if request_only:
+                print(f"requests/{case.name} request: planned (H3 {method})")
+                continue
+            middle = "Draft" if custom else "Target"
+            if _h3_baseline(args, case):
+                middle += " | H3 baseline"
+            print(f"cases/{case.name} refine: planned (H3 {method}, Source | {middle} | Output)")
+        return [], None
 
     data = args.data if args.split == "simulation" else args.data / "real"
-    edits = {(e["scene"], e["case_id"]): e for e in read(data / "benchmark_manifest.json")["edits"]}
+    edits = {} if custom else {(e["scene"], e["case_id"]): e
+                               for e in read(data / "benchmark_manifest.json")["edits"]}
     config = dict(model=args.model, steps=args.steps, seed=args.seed, noise_mode=args.noise_mode)
     files = ["refine.py", "../bench/phycove_render.py", "../bench/phycove_media.py",
              "../bench/h3.py", "../bench/inference.py"]
     if use_draft_init:
         config.update(arm="source_draft_init", strength=args.noise_strength,
-                      pipeline=PIPELINE, sglang=SGLANG_VERSION)
+                      noise_schedule=schedule, pipeline=PIPELINE, sglang=SGLANG_VERSION)
         files.extend(["h3_draft.py", "h3_draft_pipeline/__init__.py"])
         detail = "draft_init.json"
     else:
@@ -118,30 +174,55 @@ def run(args, cases):
         draft = (drafts / (case.name + ".mp4")).resolve()
         if not draft.is_file():
             raise FileNotFoundError(f"Missing published M5 draft: {draft}")
-        edit = edits[case.scene, case.case_id]
         source_hash, draft_hash = digest(source), digest(draft)
-        if (draft_hash in (source_hash, edit.get("video_sha256"))
-                or draft == (data / edit["edited_video"]).resolve()):
+        if draft_hash == source_hash:
             raise ValueError(f"{case.name}: expected a distinct M5 draft")
+        if not custom:
+            edit = edits[case.scene, case.case_id]
+            if draft_hash == edit.get("video_sha256") or draft == (data / edit["edited_video"]).resolve():
+                raise ValueError(f"{case.name}: expected a distinct M5 draft")
         # Only these fields can reach PE and H3. Target pixels are decoded after generation.
         item = dict(case=case.name, instruction=case.instruction, source=str(source),
                     draft=str(draft), source_sha256=source_hash, draft_sha256=draft_hash)
         stage = Stage(root, root / "cases" / case.name, "refine", item, config,
                       [detail, "output.request.json", "output.mp4"])
-        if args.resume and stage.hit():
-            stage.log("cached")
+        # Keep offline plans separate so preparing a different strength never
+        # alters a published output or marks its GPU refinement complete.
+        dest = (Stage(root, root / "requests" / case.name, "request", item, config,
+                      ["output.request.json"]) if request_only else stage)
+        if args.resume and dest.hit():
+            dest.log("cached")
             continue
         phycove_media.check_clip(source)
         phycove_media.check_clip(draft)
-        pending.append((stage, item))
+        if request_only:
+            params = _draft_parameters(args, item, _draft_spec(stage, item))
+            with dest.publish() as work:
+                write_json(work / "output.request.json", h3.payload(**params))
+        else:
+            pending.append((stage, item))
 
-    if pending:
-        root.mkdir(exist_ok=True, parents=True)
-        generate = _generate_from_drafts if use_draft_init else _generate_dual
-        generate(args, root, pending)
+    if request_only:
+        return [], None
+    return pending, partial(_compare, args, cases, root, drafts, data, edits, custom)
 
+
+def _compare(args, cases, root, drafts, data, edits, custom):
     for case in cases:
         folder = root / "cases" / case.name
-        target = data / edits[case.scene, case.case_id]["edited_video"]
-        phycove_render.triptych(case.source, target, folder / "output.mp4", folder / "comparison.mp4")
+        output = folder / "output.mp4"
+        panels = [("Source", case.source)]
+        if custom:
+            panels.append(("Draft", drafts / (case.name + ".mp4")))
+        else:
+            target = data / edits[case.scene, case.case_id]["edited_video"]
+            phycove_media.check_clip(target)
+            phycove_render.check_generated(output)
+            panels.append(("Target", target))
+            baseline = _h3_baseline(args, case)
+            if baseline:
+                phycove_render.check_generated(baseline)
+                panels.append(("H3 baseline", baseline))
+        panels.append(("Output", output))
+        phycove_media.compare(panels, folder / "comparison.mp4")
         print(f"[comparison] {folder / 'comparison.mp4'}", flush=True)

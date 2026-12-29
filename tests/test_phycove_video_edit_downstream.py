@@ -16,7 +16,9 @@ from code2image.video_edit.cache import read
 @pytest.fixture
 def rig(pilot, monkeypatch, request):
     p = pilot
-    if getattr(request, "param", None) is not None:
+    if getattr(request, "param", None) != "direct":
+        p.cmd.append("--with-reviews")
+    if isinstance(getattr(request, "param", None), int):
         p.cmd.extend(["--reviews", str(request.param)])
     assert p.cli() == 0
     p.decisions = []
@@ -103,6 +105,40 @@ def rig(pilot, monkeypatch, request):
     monkeypatch.setattr(runtime, "run_worker", worker)
     monkeypatch.setattr(gpt_tasks, "make_client", lambda args: type("GPT", (), {"complete": staticmethod(client)})())
     return p
+
+
+@pytest.mark.parametrize("rig", ["direct"], indirect=True)
+def test_default_skips_both_reviewers_and_publishes_despite_numeric_mismatch(rig, monkeypatch):
+    rig.unauthorized = True
+    monkeypatch.setattr(gpt_tasks, "comparison", lambda *a, **kw: pytest.fail("review montage"))
+    assert rig.cli("--stop-after", "render") == 0
+    assert rig.ledger == [inverse.AUTHOR, editor.AUTHOR, editor.AUTHOR]
+    assert read(rig.src / "replay_review.json") == dict(decision="skipped", passed=None,
+                                                        numeric_passed=False)
+    assert read(rig.src / "replay/metrics.json")["passed"] is False
+    assert read(rig.src / "fit.json")["history"] == []
+    for name in ("hidden_1", "hidden_2"):
+        assert read(rig.output / name / "edit_review.json")["passed"] is None
+        assert (rig.drafts / f"{name}.mp4").is_file()
+    rig.ledger.clear()
+    rig.solver_calls.clear()
+    assert rig.cli("--stop-after", "render") == 0
+    assert not rig.ledger and not rig.solver_calls
+    assert rig.cli("--with-reviews", "--start-at", "replay", "--stop-after", "render") == 1
+
+
+@pytest.mark.parametrize("rig", ["direct"], indirect=True)
+def test_default_resumes_old_rejected_fit_without_repeating_search(rig):
+    rig.unauthorized = True
+    assert rig.cli("--with-reviews", "--stop-after", "fit") == 1
+    previous = read(rig.src / "replay_review.json")
+    rig.ledger.clear()
+    rig.solver_calls.clear()
+    assert rig.cli("--stop-after", "render") == 0
+    assert rig.ledger == [editor.AUTHOR, editor.AUTHOR]
+    assert len(rig.solver_calls) == 3  # source replay and two edits
+    assert read(rig.src / "replay_review.json") == previous
+    assert len(list(rig.drafts.glob("*.mp4"))) == 2
 
 
 def test_two_edits_resume_and_repair(rig):

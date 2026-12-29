@@ -112,6 +112,35 @@ def test_particle_replay_metrics_and_prefix(tmp_path):
         physics.check_motion(scene, case)
 
 
+def test_unsegmented_fill_has_no_measured_error(tmp_path):
+    water = dict(id="water", dynamic=True, shape="mesh", reconstruction=dict(proxy="cavity"),
+                 fill=dict(container="cup"))
+    cup = dict(id="cup", dynamic=False, shape="mesh")
+    scene = dict(frames=1, fps=24, width=100, height=100, K=np.eye(3).tolist(),
+                 view=np.eye(4).tolist(), objects=[cup, water])
+    write_json(tmp_path / "tracks.json", dict(tracks=[]))
+    write_json(tmp_path / "frames.json", dict(width=100, height=100))
+    write_json(tmp_path / "scene_plan.json", dict(contact_chain=[]))
+    (tmp_path / "motion").mkdir()
+    np.savez(tmp_path / "motion/00000.npz", water__particles=np.array([[0., 0., 1.]]))
+    metrics = inverse_metrics.evaluate(tmp_path, scene, tmp_path, dict(contacts=[]))
+    assert not metrics["passed"] and metrics["median_center_error"] is None
+    assert metrics["by_object"]["water"]["coverage"] == 0
+    del water["reconstruction"]
+    with pytest.raises(ValueError, match="No visible"):
+        inverse_metrics.evaluate(tmp_path, scene, tmp_path, dict(contacts=[]))
+
+
+def test_position_fit_preserves_fill_offset(mixed):
+    scene, source, _ = mixed
+    vessel, water = scene["objects"][1], scene["objects"][3]
+    water.update(fill=dict(container=vessel["id"]), position=[1, 0, .99])
+    variables = [dict(object_id=vessel["id"], property="position", axis=0)]
+    fitted, _ = inverse._candidate(scene, compile_program(source, scene), variables, [1.05])
+    assert fitted["objects"][3]["position"] == [1.05, 0., .99]
+    assert water["position"] == [1, 0, .99]
+
+
 @pytest.mark.parametrize("section", ["round", "rectangular"])
 def test_closed_vessel_and_separate_initial_fill(section):
     from collections import Counter

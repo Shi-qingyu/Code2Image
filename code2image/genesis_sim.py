@@ -10,6 +10,8 @@ import logging
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
 
 import genesis as gs
 import numpy as np
@@ -28,15 +30,61 @@ def _fixed(body):
     return body["solver"] == "static" or body["fixed"]
 
 
-def _morph(obj, fixed):
+def _quat(rotation, name):
+    rotation = np.asarray(rotation, dtype=np.float64)
+    if (rotation.shape != (3, 3) or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4)
+            or np.linalg.det(rotation) < 0):
+        raise ValueError(f"{name}: invalid initial rotation")
+    return tuple(map(float, gs.utils.geom.R_to_quat(rotation)))
+
+
+def _mjcf(obj, fixed, density, path):
+    """Keep every convex part as a separate geom on one rigid link.
+
+    Body coordinates remain those of the renderer. MuJoCo computes the
+    inertial frame (including an offset COM) from the part volumes.
+    """
+    def numbers(values):
+        return " ".join(str(float(x)) for x in values)
+
+    root = ET.Element("mujoco")
+    body = ET.SubElement(ET.SubElement(root, "worldbody"), "body", name="assembly")
+    if not fixed:
+        # Genesis 0.3.14 requires a named joint when parsing MJCF.
+        ET.SubElement(body, "freejoint", name="root")
+    for i, part in enumerate(obj["parts"]):
+        shape = part["shape"]
+        x, y, z = np.asarray(part["size"]) / 2
+        if shape == "sphere":
+            size = (x,)
+        elif shape == "cylinder":
+            size = (x, z)
+        elif shape == "capsule":
+            # MJCF uses half the distance between cap centres.
+            if z < x:
+                raise ValueError(f"{obj['id']}: capsule shorter than its diameter")
+            shape, size = ("sphere", (x,)) if z == x else ("capsule", (x, z - x))
+        elif shape in ("box", "ellipsoid"):
+            size = (x, y, z)
+        else:
+            raise ValueError(f"{obj['id']}: unsupported collision shape {shape!r}")
+        ET.SubElement(body, "geom", name=f"part{i}", type=shape, size=numbers(size),
+                      pos=numbers(part["offset"]), quat=numbers(_quat(part["rotation"], obj["id"])),
+                      density=str(float(density)))
+    ET.ElementTree(root).write(path)
+
+
+def _morph(obj, fixed, *, path=None, density=1000.):
     pos, size = tuple(obj["position"]), tuple(obj["size"])
     pose = dict(pos=pos)
     if "rotation" in obj:
-        rotation = np.asarray(obj["rotation"], dtype=np.float64)
-        if (rotation.shape != (3, 3) or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4)
-                or np.linalg.det(rotation) < 0):
-            raise ValueError(f"{obj['id']}: invalid initial rotation")
-        pose["quat"] = tuple(map(float, gs.utils.geom.R_to_quat(rotation)))
+        pose["quat"] = _quat(obj["rotation"], obj["id"])
+    if obj.get("parts"):
+        if obj["shape"] == "cylinder":
+            return gs.morphs.Cylinder(**pose, radius=size[0] / 2, height=size[2], fixed=fixed)
+        if obj["shape"] in ("capsule", "ellipsoid", "compound"):
+            _mjcf(obj, fixed, density, path)
+            return gs.morphs.MJCF(file=str(path), **pose, default_armature=0., requires_jac_and_IK=False)
     if obj["shape"] == "plane":
         if not fixed:
             raise ValueError("Genesis planes must be static")
@@ -48,7 +96,8 @@ def _morph(obj, fixed):
     if obj["shape"] == "mesh" and obj["mesh"]:
         # Registration already put this OBJ in metres with Z up and a local origin.
         options = dict(convexify=True, decompose_object_error_threshold=0.) if obj.get("hollow") else {}
-        return gs.morphs.Mesh(file=obj["mesh"], **pose, fixed=fixed, file_meshes_are_zup=True, **options)
+        return gs.morphs.Mesh(file=obj["mesh"], scale=obj.get("mesh_scale", 1.),
+                              **pose, fixed=fixed, file_meshes_are_zup=True, **options)
     raise ValueError(f"{obj['id']}: missing mesh or unsupported shape {obj['shape']}")
 
 
@@ -95,6 +144,47 @@ def _domain(job):
     return lo - pad, hi + pad
 
 
+def _in_part(points, part, margin=0.):
+    """Test body-local points against one oriented part, or a padded contact estimate."""
+    p = np.abs((points - part["offset"]) @ part["rotation"])
+    half = np.asarray(part["size"]) * .5
+    shape = part["shape"]
+    if shape == "box":
+        return np.linalg.norm(np.maximum(p - half, 0.), axis=1) <= margin
+    if shape in ("ellipsoid", "sphere"):
+        return np.sum((p / (half + margin))**2, axis=1) <= 1.
+    if shape == "cylinder":
+        radius = np.linalg.norm(p[:, :2], axis=1)
+        return np.hypot(np.maximum(radius - half[0], 0.), np.maximum(p[:, 2] - half[2], 0.)) <= margin
+    if shape == "capsule":
+        p[:, 2] = np.maximum(p[:, 2] - (half[2] - half[0]), 0.)
+        return np.linalg.norm(p, axis=1) <= half[0] + margin
+    raise ValueError(f"Unknown particle shape {shape!r}")
+
+
+def _sample_parts(obj, spacing):
+    """One regular lattice for the entire union, with stable material-point IDs."""
+    # Sample in body space so that changing an initial pose preserves particle
+    # topology. Each occupied cell contributes one particle of volume spacing³.
+    counts = np.maximum(1, np.floor(np.asarray(obj["size"]) / spacing + .5).astype(int))
+    center = (counts - 1) / 2
+    batches = []
+    # Bound the temporary memory used by point-in-solid tests.
+    total = math.prod(map(int, counts))
+    for start in range(0, total, 65536):
+        idx = np.arange(start, min(total, start + 65536))
+        points = (np.column_stack(np.unravel_index(idx, counts)) - center) * spacing
+        inside = np.zeros(len(points), dtype=bool)
+        for part in obj["parts"]:
+            inside |= _in_part(points, part)
+        if inside.any():
+            batches.append(points[inside])
+    if not batches:
+        raise ValueError(f"{obj['id']}: no particles inside geometry, decrease --particle-size")
+    R = np.asarray(obj.get("rotation", np.eye(3)))
+    return np.concatenate(batches) @ R.T + obj["position"]
+
+
 def _build(job, material_types):
     bodies = job["program"]["bodies"]
     fps, steps = job["scene"]["fps"], job["substeps"]
@@ -123,16 +213,25 @@ def _build(job, material_types):
     materials = dict(rigid=gs.materials.Rigid, elastic=gs.materials.MPM.Elastic,
                      plastic=gs.materials.MPM.ElastoPlastic, sand=gs.materials.MPM.Sand,
                      liquid=gs.materials.MPM.Liquid)
-    entities = {}
-    for obj in job["scene"]["objects"]:
-        name = obj["id"]
-        b = bodies[name]
-        cls = material_types[name] if material_types is not None else materials[b["material"]]
-        material = _material(b, cls, couple_mpm=bool(soft), dt=dt,
-                             hollow_dx=1 / density if soft and obj.get("hollow") else None)
-        entities[name] = scene.add_entity(
-            morph=_morph(obj, _fixed(b)), material=material,
-            vis_mode="particle" if b["solver"] == "mpm" else "visual")
+    entities, particles = {}, {}
+    # Genesis parses MJCF at add_entity. Recreate it on every build from
+    # the current edited geometry, including any resized or replaced parts.
+    with TemporaryDirectory() as folder:
+        for i, obj in enumerate(job["scene"]["objects"]):
+            name = obj["id"]
+            b = bodies[name]
+            cls = material_types[name] if material_types is not None else materials[b["material"]]
+            material = _material(b, cls, couple_mpm=bool(soft), dt=dt,
+                                 hollow_dx=1 / density if soft and obj.get("hollow") else None)
+            if obj.get("parts") and b["solver"] == "mpm":
+                # Use the same allocation path as a Genesis emitter. No mesh
+                # resampling, skin vertices or duplicate particles in overlaps.
+                particles[name] = _sample_parts(obj, job["particle_size"]).astype(gs.np_float)
+                morph = gs.morphs.Nowhere(n_particles=len(particles[name]))
+            else:
+                morph = _morph(obj, _fixed(b), path=Path(folder) / f"{i}.xml", density=b["density"])
+            entities[name] = scene.add_entity(
+                morph=morph, material=material, vis_mode="particle" if b["solver"] == "mpm" else "visual")
     # Genesis 0.3.14 eagerly builds an EGL renderer even with show_viewer=False.
     # Rasterizer.build() returns early with no context. Detach only this scene's
     # camera rasterizer, leaving the visualizer's own context and lifecycle intact.
@@ -141,6 +240,12 @@ def _build(job, material_types):
     if vis.viewer is None and not vis.cameras:
         vis.rasterizer._context = None
     scene.build(n_envs=0)
+    for name, points in particles.items():
+        entity = entities[name]
+        if not entity.solver.boundary.is_inside(points):
+            raise ValueError(f"{name}: particles outside the MPM domain, enlarge --mpm-bounds")
+        entity.set_particles_pos(_tensor(points))
+        entity.set_particles_active(gs.ACTIVE)
     return scene, entities, steps, dt
 
 
@@ -199,6 +304,17 @@ def _save_frame(folder, frame, bodies, entities, removed=None):
     return data
 
 
+def _record_liquid_volume(history, data):
+    """Volume relative to rest, diagnostic only. Particles have equal rest volumes."""
+    for name, ratios in history.items():
+        F = data.get(name + "__F")
+        if F is None or not len(F):
+            ratios.append(None)  # Keep frame indices aligned after removal.
+            continue
+        ratio = np.linalg.det(np.asarray(F, dtype=np.float64)).mean()
+        ratios.append(float(ratio) if np.isfinite(ratio) else None)
+
+
 def _particle_proximity(world, data, spacing):
     """Frame-level geometry estimates only. Never feed these back into solver triggers."""
     from scipy.spatial import cKDTree
@@ -218,6 +334,8 @@ def _particle_proximity(world, data, spacing):
             local = (pts - data[b + "__pos"]) @ data[b + "__rot"]
             if obj["shape"] == "plane":
                 near = local[:, 2].min() <= spacing
+            elif obj.get("parts"):
+                near = any(_in_part(local, part, spacing).any() for part in obj["parts"])
             elif obj["shape"] == "sphere":
                 near = np.linalg.norm(local, axis=1).min() <= obj["size"][0] / 2 + spacing
             else:
@@ -471,12 +589,16 @@ def simulate(job, material_types=None):
     gs.init(backend=backend, seed=job["seed"], logging_level=logging.WARNING)
     try:
         world = _Simulation(job, *_build(job, material_types))
-        timeline, removed = {}, None
+        timeline, removed, volumes = {}, None, {}
         if job.get("video_edit"):
             from .video_edit.interventions import schedule, intervene
             timeline = schedule(job)
             removed = set()
             world.log["interventions"] = []
+            volumes = {k: [] for k in world.soft if world.objects[k].get("parts")
+                       and world.bodies[k]["material"] == "liquid"}
+            if volumes:
+                world.log["liquid_volume_ratio"] = volumes
         frames, steps = job["scene"]["frames"], world.steps
         print(f"Genesis: {frames} frames, {steps} ticks/frame, dt={world.dt:g}s", flush=True)
         # Material changes may alter the stable step size. Recompute ticks from
@@ -493,6 +615,7 @@ def simulate(job, material_types=None):
                 world.triggers(tick)
                 if tick == start:
                     data = _save_frame(folder, frame, world.bodies, world.entities, removed)
+                    _record_liquid_volume(volumes, data)
                     if world.soft and job.get("video_edit"):
                         current = _particle_proximity(world, data, job["particle_size"])
                         for pair in sorted(current - nearby):

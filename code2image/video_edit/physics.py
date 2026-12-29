@@ -1,4 +1,4 @@
-"""Validated rigid and MPM programs, solver outputs and 3DGS rendering jobs."""
+"""Validated rigid and MPM programs, solver outputs and draft rendering."""
 
 import json
 from pathlib import Path
@@ -112,6 +112,14 @@ def simulate(args, scene, program, folder, interventions=()):
 def render(args, scene, program, folder, *, controls=True, motion=None):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    if scene.get("asset_mode") in ("primitive", "compound"):
+        from . import primitive_render
+        if controls:
+            raise ValueError("Primitive rendering produces RGB drafts only")
+        path = primitive_render.render(scene, program, folder, Path(motion or folder / "motion"),
+                                       particle_size=getattr(args, "particle_size", None))
+        check_clip(path)
+        return path
     job = dict(out=folder, scene=scene, program=program, controls=controls,
                motion=motion or folder / "motion", save_gaussians=False, neighbors=8,
                ffmpeg=imageio_ffmpeg.get_ffmpeg_exe())

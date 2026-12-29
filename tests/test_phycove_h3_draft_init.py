@@ -44,6 +44,39 @@ def test_initialize_uses_actual_video_sigma_and_matching_audio_step(inputs):
         assert torch.equal(state[key], rows)
 
 
+def test_exact_draft_uses_point_eight_for_both_noise_and_denoising(inputs):
+    state, _, draft = inputs
+    # H3 Ref2VA uses a float32 grid with a shift of 12 for video and 3 for audio.
+    base = torch.linspace(1.0, 0.0, 201, dtype=torch.float32)
+    sigmas = {key: (shift * base / (1 + (shift - 1) * base)).tolist()
+              for key, shift in (("video", 12.0), ("audio", 3.0))}
+    updated, remaining, k = initialize(state, sigmas, draft, 0.8, schedule="exact")
+    assert k == 150
+    assert len(remaining["video"]) - 1 == 50
+    assert remaining["video"] == [0.8, *sigmas["video"][151:]]
+    assert remaining["audio"] == sigmas["audio"][150:]
+    torch.testing.assert_close(
+        updated["initial_video_rows"], 0.2 * draft + 0.8 * state["initial_video_rows"]
+    )
+    torch.testing.assert_close(
+        updated["initial_audio_rows"], sigmas["audio"][150] * state["initial_audio_rows"]
+    )
+
+
+@pytest.mark.parametrize(("strength", "k"), [(0.99, 0), (0.61, 3), (0.78, 3), (0.001, 5)])
+def test_exact_between_steps_keeps_lower_grid_and_paired_audio(inputs, strength, k):
+    state, sigmas, draft = inputs
+    updated, remaining, index = initialize(state, sigmas, draft, strength, schedule="exact")
+    assert index == k
+    assert remaining["video"] == [strength, *sigmas["video"][k + 1:]]
+    audio = np.interp(strength, sigmas["video"][::-1], sigmas["audio"][::-1])
+    assert remaining["audio"] == pytest.approx([audio, *sigmas["audio"][k + 1:]])
+    torch.testing.assert_close(
+        updated["initial_video_rows"], (1 - strength) * draft + strength * state["initial_video_rows"]
+    )
+    torch.testing.assert_close(updated["initial_audio_rows"], audio * state["initial_audio_rows"])
+
+
 @pytest.mark.parametrize(("strength", "expected_k"), [(0.999, 1), (0.001, 5)])
 def test_initialize_excludes_both_schedule_endpoints(inputs, strength, expected_k):
     state, sigmas, draft = inputs

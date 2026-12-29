@@ -1,1 +1,1 @@
-"""PhyCoVE reconstruction, inverse physics, edited 3DGS drafts and H3 refinement."""
+"""PhyCoVE reconstruction, rigid primitive or 3DGS drafts, and H3 refinement."""
