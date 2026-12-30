@@ -18,7 +18,8 @@ QWEN = ROOT.parents[1] / "reward_model/VideoReward/checkpoints/Qwen/Qwen3.8-27B"
 
 
 def options(argv=None):
-    p = argparse.ArgumentParser(prog="python -m code2image.video_edit", description=__doc__)
+    p = argparse.ArgumentParser(prog="python -m code2image.video_edit", description=__doc__,
+                                epilog="For 2D motion editing use python -m code2image.video_edit motion --help")
     p.add_argument("action", choices=["run"])
     p.add_argument("--data", type=Path, default=Path("data/PhyCoVE"))
     p.add_argument("--out", type=Path)
@@ -276,6 +277,11 @@ def run(args):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["motion"]:
+        from .motion.__main__ import main as motion_main
+
+        return motion_main(argv[1:])
     try:
         return run(options(argv))
     except (OSError, ValueError, KeyError) as exc:

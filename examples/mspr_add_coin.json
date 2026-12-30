@@ -1,0 +1,39 @@
+{
+  "objects": [
+    {
+      "object_id": "ruler",
+      "visual_asset": "object_001.glb",
+      "physical_proxy": {
+        "type": "elastic_beam",
+        "geometry": {"length": 0.30, "width": 0.03, "thickness": 0.002, "segments": 30},
+        "material": {"type": "plastic", "young_modulus": 2500000000, "density": 1100, "damping_ratio": 0.18}
+      },
+      "constraints": [{"type": "clamped", "region": "left_end"}],
+      "intervention": [
+        {"type": "force", "region": "right_end", "time": 0, "vector": [0, 0, -0.0184]},
+        {"type": "force", "region": "right_end", "time": 0.085, "duration": 0.026, "vector": [0, 0, -0.092]},
+        {"type": "force", "region": "right_end", "time": 0.29, "vector": [0, 0, -0.0449]}
+      ],
+      "binding": "beam_skinning"
+    },
+    {
+      "object_id": "extra_coin",
+      "clone_from": "coin",
+      "visual_asset": "object_000.glb",
+      "physical_proxy": {"type": "attached_mass", "parent": "ruler", "u": 0.5, "mass": 0.006, "offset_m": [0, 0, 0.003]},
+      "binding": "beam_rigid"
+    },
+    {
+      "object_id": "coin",
+      "visual_asset": "object_000.glb",
+      "physical_proxy": {"type": "attached_mass", "parent": "ruler", "time": 0.29, "u": 0.84, "mass": 0.006, "offset_m": [0, 0, 0.003]},
+      "binding": "beam_rigid"
+    }
+  ],
+  "assumptions": [
+    "The visible span starts at the book edge. Geometry, material and mass are illustrative priors.",
+    "Both coins are 6 g. The added coin sticks at midspan. The source coin sticks near the tip after its first bounce.",
+    "Weight is approximated by an equivalent tip force preserving static tip deflection. The first impact is approximated by a short downward load."
+  ],
+  "unresolved": ["No free collision, sliding or lift-off prediction. The first bounce uses observed timing."]
+}

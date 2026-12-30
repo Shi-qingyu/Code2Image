@@ -1,0 +1,105 @@
+diff --git a/code2image/mspr/perception.py b/code2image/mspr/perception.py
+--- a/code2image/mspr/perception.py
++++ b/code2image/mspr/perception.py
+@@ -107,12 +107,43 @@
+     return inventory, grounding
+ 
+ 
+-def parse_grounding(text, indices):
+-    """One model response. Allow one unambiguous missing closer, never infer a value."""
+-    response = text.rsplit("</think>", 1)[-1].strip()
+-    if response.startswith("```") and response.endswith("```"):
+-        response = response[3:-3].removeprefix("json").strip()
+-    changes = []
++def _grounding_payload(text, changes):
++    """Unwrap a single answer. Never search for a valid nested object."""
++    response = text.rsplit("</think>", 1)[-1].strip()
++    if not response:
++        raise ValueError("Qwen returned no answer after the reasoning section")
++    if response.startswith(("{", "[")):
++        return response  # JSON may itself contain backticks in strings.
++    if "```" in response:
++        parts = response.split("```")
++        if len(parts) != 3 or parts[2].strip():
++            raise ValueError("Expected exactly one closed JSON block at the end of the Qwen reply")
++        prefix, payload, _ = parts
++        payload = payload.strip()
++        if payload[:4].lower() == "json":
++            payload = payload[4:].lstrip()
++        if not payload.startswith("{"):
++            raise ValueError("Expected a JSON object in the Qwen answer block")
++        kind = "extract_fenced_json"
++    else:
++        start = response.find("{")
++        if start < 0:
++            raise ValueError("No JSON object in the Qwen reply")
++        prefix, payload = response[:start], response[start:]
++        kind = "strip_prose_prefix"
++    # A preceding candidate, broken wrapper, or array must not be skipped.
++    # Bracketed coordinate mentions in the explanation are common.
++    if "{" in prefix or "}" in prefix or prefix.count("[") != prefix.count("]"):
++        raise ValueError("Ambiguous prefix before the Qwen answer")
++    if prefix.strip():
++        changes.append(dict(kind=kind, prefix_chars=len(prefix)))
++    return payload
++
++
++def parse_grounding(text, indices):
++    """One model response. Allow one unambiguous missing closer, never infer a value."""
++    changes = []
++    response = _grounding_payload(text, changes)
+     try:
+         raw = json.loads(response)
+     except json.JSONDecodeError as exc:
+diff --git a/tests/test_phycove_mspr_perception.py b/tests/test_phycove_mspr_perception.py
+--- a/tests/test_phycove_mspr_perception.py
++++ b/tests/test_phycove_mspr_perception.py
+@@ -42,6 +42,48 @@
+     assert grounding["objects"][0]["roles"] == target["roles"]
+ 
+ 
++@pytest.mark.parametrize(("opening", "closing", "kind"), [
++    ("```json\n", "\n```", "extract_fenced_json"),
++    ("```JSON\r\n", "\r\n```", "extract_fenced_json"),
++    ("```\n", "\n```", "extract_fenced_json"),
++    ("", "", "strip_prose_prefix"),
++])
++def test_explanation_before_one_grounding_answer(opening, closing, kind):
++    prefix = "A possible range is [1, 2, 3, 4].\n\nFinal answer:\n"
++    answer = json.dumps(dict(ADD, ambiguity='The label reads "A {B}".'))
++    expected = perception.parse_grounding(answer, [0, 95])
++    inv, grounding, changes = perception.parse_grounding(prefix + opening + answer + closing, [0, 95])
++    assert (inv, grounding) == expected[:2]
++    assert changes == [dict(kind=kind, prefix_chars=len(prefix))]
++    assert perception.parse_grounding(opening + answer + closing, [0, 95]) == expected
++
++
++def test_grounding_never_selects_between_candidates_or_unwraps_an_array():
++    answer = json.dumps(ADD)
++    block = "```json\n" + answer + "\n```"
++    for malformed in ("", "Only prose", "Prefix: " + block + block, answer + "\n" + block,
++                      "Prefix: " + answer + "\n" + answer, "Prefix: [" + answer + "]",
++                      "Prefix: " + block + " trailing text", "Prefix: " + block[:-3],
++                      'Prefix: {"unfinished": ' + block, "Prefix: " + block.replace("json", "python")):
++        with pytest.raises(ValueError):
++            perception.parse_grounding(malformed, [0, 95])
++
++
++def test_fenced_explanation_cannot_bypass_grounding_checks():
++    raw = dict(ADD, objects=[dict(DOT, keyframe=9)])
++    with pytest.raises(ValueError, match="unseen"):
++        perception.parse_grounding("Analysis\n```json\n" + json.dumps(raw) + "\n```", [0, 95])
++
++
++def test_explanation_and_existing_normalizations_compose():
++    obs = dict(frame_index=95, bbox_2d=[15, 25, 35, 45])
++    raw = dict(ADD, objects=[dict(DOT, observations=[dict(obs, note="later")])])
++    text = "Details\n```json\n" + json.dumps(raw)[:-1] + "\n```"
++    _, result, changes = perception.parse_grounding(text, [0, 95])
++    assert result["objects"][0]["observations"] == [obs]
++    assert [c["kind"] for c in changes] == ["extract_fenced_json", "insert_closer", "ignore_note"]
++
++
+ @pytest.mark.parametrize("missing", [None, "]", "}"])
+ def test_single_qwen_receipt_preserves_original_and_clean_boxes(tmp_path, monkeypatch, missing):
+     obs = dict(frame_index=95, bbox_2d=[460, 380, 550, 450])

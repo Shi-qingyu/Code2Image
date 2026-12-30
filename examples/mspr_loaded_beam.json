@@ -1,0 +1,68 @@
+{
+  "objects": [
+    {
+      "object_id": "ruler",
+      "visual_asset": "object_001.glb",
+      "physical_proxy": {
+        "type": "elastic_beam",
+        "geometry": {
+          "length": 0.3,
+          "width": 0.03,
+          "thickness": 0.002,
+          "segments": 30
+        },
+        "material": {
+          "type": "plastic",
+          "young_modulus": 2500000000,
+          "density": 1100,
+          "damping_ratio": 0.02
+        }
+      },
+      "constraints": [
+        {
+          "type": "clamped",
+          "region": "left_end"
+        }
+      ],
+      "intervention": [
+        {
+          "type": "prescribed_displacement",
+          "region": "right_end",
+          "displacement": [
+            0,
+            0,
+            -0.03
+          ],
+          "duration": 0.3
+        },
+        {
+          "type": "release",
+          "region": "right_end",
+          "time": 0.3
+        }
+      ],
+      "binding": "beam_skinning"
+    },
+    {
+      "object_id": "payload",
+      "clone_from": "coin",
+      "visual_asset": "object_000.glb",
+      "physical_proxy": {
+        "type": "attached_mass",
+        "parent": "ruler",
+        "u": 0.5,
+        "mass": 0.006,
+        "offset_m": [
+          0,
+          0,
+          0.003
+        ]
+      },
+      "binding": "beam_rigid"
+    }
+  ],
+  "assumptions": [
+    "The visible beam spans from the clamp to the tip.",
+    "The added 6 g mass stays attached at midspan. Dynamics use the illustrative beam parameters about static equilibrium."
+  ]
+}

@@ -108,21 +108,22 @@ class Client:
         _api_key(key_env)  # Fail early without keeping credentials on the client.
 
     def complete(self, instructions: str, prompt: str, *,
-                 image: Path | None = None) -> tuple[str, dict]:
+                 image: Path | list[Path] | None = None) -> tuple[str, dict]:
         payload = {"model": self.model}
         content = prompt
+        images = image if isinstance(image, list) else ([] if image is None else [image])
         if self.api == "responses":
-            if image is not None:
-                content = [{"type": "input_text", "text": prompt},
-                           {"type": "input_image", "image_url": _image_url(image)}]
+            if images:
+                content = [{"type": "input_text", "text": prompt}]
+                content.extend({"type": "input_image", "image_url": _image_url(p)} for p in images)
             payload.update(instructions=instructions, store=False,
                            input=[{"role": "user", "content": content}])
             if self.effort is not None:
                 payload["reasoning"] = {"effort": self.effort}
         else:
-            if image is not None:
-                content = [{"type": "text", "text": prompt},
-                           {"type": "image_url", "image_url": {"url": _image_url(image)}}]
+            if images:
+                content = [{"type": "text", "text": prompt}]
+                content.extend({"type": "image_url", "image_url": {"url": _image_url(p)}} for p in images)
             payload["messages"] = [{"role": "system", "content": instructions},
                                    {"role": "user", "content": content}]
             if self.effort is not None:

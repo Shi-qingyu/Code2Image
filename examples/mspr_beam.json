@@ -1,0 +1,15 @@
+{
+  "object_id": "ruler",
+  "visual_asset": "object_001.glb",
+  "physical_proxy": {
+    "type": "elastic_beam",
+    "geometry": {"length": 0.30, "width": 0.03, "thickness": 0.002, "segments": 30},
+    "material": {"type": "plastic", "young_modulus": 2500000000, "density": 1100, "damping_ratio": 0.02}
+  },
+  "constraints": [{"type": "clamped", "region": "left_end"}],
+  "intervention": [
+    {"type": "prescribed_displacement", "region": "right_end", "displacement": [0, 0, -0.03], "duration": 0.3},
+    {"type": "release", "region": "right_end", "time": 0.3}
+  ],
+  "binding": "beam_skinning"
+}
